@@ -38,6 +38,7 @@ void falcon_default_config(falcon_config_t *cfg) {
     cfg->verify           = true;
     cfg->bus_resets       = 0;
     cfg->reset_type       = RESET_NVME;
+    cfg->io_mode          = IO_MODE_BLOCK;
     cfg->inject_corrupt_test = false;
     cfg->quiet            = false;
 }
@@ -454,8 +455,19 @@ static void handle_io_completion(falcon_worker_t *w, uint64_t start_lba, uint64_
         } else {
             w->io_errors++;
             char msg[256];
-            snprintf(msg, sizeof(msg), "Stream %s I/O error at LBA %llu (size=%zu, res=%ld)",
-                     w->scfg.name, (unsigned long long)start_lba, io_size, res_bytes);
+            if (sh->dev->io_mode == IO_MODE_CDB) {
+                pthread_mutex_lock(&sh->dev->last_cdb_lock);
+                nvme_cdb_cmd_t err_cdb = sh->dev->last_error_cdb;
+                pthread_mutex_unlock(&sh->dev->last_cdb_lock);
+                snprintf(msg, sizeof(msg),
+                         "Stream %s CDB(%s) [%s] nvme_op=0x%02x cdw10=0x%08x cdw11=0x%08x cdw12=0x%08x err=%d",
+                         w->scfg.name, is_write ? "write(16)" : "read(16)",
+                         err_cdb.cdb_hex, err_cdb.nvme_opcode,
+                         err_cdb.cdw10, err_cdb.cdw11, err_cdb.cdw12, err_cdb.status);
+            } else {
+                snprintf(msg, sizeof(msg), "Stream %s I/O error at LBA %llu (size=%zu, res=%ld)",
+                         w->scfg.name, (unsigned long long)start_lba, io_size, res_bytes);
+            }
             record_first_error(sh, msg);
         }
     } else {
@@ -549,10 +561,8 @@ static void run_sync_worker(falcon_worker_t *w) {
         }
 
         uint64_t submit_us = nvme_now_us();
-        off_t offset_bytes = (off_t)(lba * NVME_DEFAULT_BLOCK_SIZE);
-        ssize_t res = is_write ?
-            pwrite(sh->dev->fd, io_buf, io_size, offset_bytes) :
-            pread(sh->dev->fd, io_buf, io_size, offset_bytes);
+        uint64_t offset_bytes = lba * NVME_DEFAULT_BLOCK_SIZE;
+        ssize_t res = nvme_io_sync(sh->dev, io_buf, io_size, offset_bytes, is_write, NULL);
 
         handle_io_completion(w, lba, num_blocks, io_size, seq, is_write,
                              io_buf, pre_epochs, (long)res, submit_us, seg);
@@ -565,6 +575,11 @@ static void run_sync_worker(falcon_worker_t *w) {
 
 static void run_async_worker(falcon_worker_t *w) {
     falcon_shared_ctx_t *sh = w->shared;
+    if (sh->dev->io_mode == IO_MODE_CDB) {
+        /* Direct CDB / NVMe passthrough ioctl mode (nvme_scsi_implementer _do_sync_command) */
+        run_sync_worker(w);
+        return;
+    }
     int qd = w->scfg.qd;
     if (qd < 1) qd = 1;
     if (qd > FALCON_MAX_QD) qd = FALCON_MAX_QD;
@@ -707,6 +722,7 @@ int falcon_run(const falcon_config_t *cfg, falcon_results_t *results_out) {
         fprintf(stderr, "[FALCON] Failed to open %s: %s\n", cfg->device_path, strerror(-rc));
         return rc;
     }
+    nvme_device_set_io_mode(&dev, cfg->io_mode);
 
     falcon_stream_cfg_t streams[FALCON_MAX_THREADS];
     int num_streams = falcon_build_streams(cfg, streams, FALCON_MAX_THREADS);
@@ -827,6 +843,7 @@ int falcon_run(const falcon_config_t *cfg, falcon_results_t *results_out) {
     results_out->total_iops     = (double)total_ios / results_out->elapsed_sec;
     results_out->total_bw_mib_s = ((double)total_bytes / (1024.0 * 1024.0)) / results_out->elapsed_sec;
 
+    results_out->cdb_cmds_issued        = atomic_load(&dev.cdb_cmds_issued);
     results_out->resets_triggered       = atomic_load(&dev.reset_count);
     results_out->io_errors             += atomic_load(&dev.reset_timeout_errors);
     results_out->last_reset_recovery_ms = (double)atomic_load(&dev.last_reset_recovery_us) / 1000.0;
@@ -871,6 +888,8 @@ int falcon_write_json_report(const char *path, const falcon_config_t *cfg,
     fprintf(fp, "  \"suite\": \"falcon\",\n");
     fprintf(fp, "  \"passed\": %s,\n", res->passed ? "true" : "false");
     fprintf(fp, "  \"device\": \"%s\",\n", cfg->device_path);
+    fprintf(fp, "  \"io_mode\": \"%s\",\n", cfg->io_mode == IO_MODE_CDB ? "cdb" : "block");
+    fprintf(fp, "  \"implementer\": \"%s\",\n", cfg->io_mode == IO_MODE_CDB ? "nvme_scsi_implementer" : "linux_block_aio");
     fprintf(fp, "  \"preset\": \"%s\",\n", cfg->preset);
     fprintf(fp, "  \"num_segments\": %d,\n", res->num_segments);
     fprintf(fp, "  \"num_streams\": %d,\n", num_streams);
@@ -886,6 +905,7 @@ int falcon_write_json_report(const char *path, const falcon_config_t *cfg,
     fprintf(fp, "    \"green_ios\": %llu,\n", (unsigned long long)res->green_ios);
     fprintf(fp, "    \"sync_ios\": %llu,\n", (unsigned long long)res->sync_ios);
     fprintf(fp, "    \"async_ios\": %llu,\n", (unsigned long long)res->async_ios);
+    fprintf(fp, "    \"cdb_cmds_issued\": %llu,\n", (unsigned long long)res->cdb_cmds_issued);
     fprintf(fp, "    \"pause_events\": %llu,\n", (unsigned long long)res->pause_events);
     fprintf(fp, "    \"skip_events\": %llu\n", (unsigned long long)res->skip_events);
     fprintf(fp, "  },\n");

@@ -46,6 +46,7 @@ void storm_default_config(storm_config_t *cfg) {
     cfg->pcie_resets      = 2;
     cfg->sweep_passes     = 1;
     cfg->lat_limit_us     = 50000; /* 50ms default SLA violation threshold */
+    cfg->io_mode          = IO_MODE_BLOCK;
     cfg->no_tune          = false;
     cfg->fast_sim         = false;
     cfg->inject_corrupt_test = false;
@@ -532,7 +533,7 @@ static void *storm_worker_entry(void *arg) {
     nvme_pin_thread_to_numa(sh->dev->numa_node, w->thread_idx);
 
     aio_context_t aio_ctx = 0;
-    bool use_aio = (nvme_aio_setup(STORM_MAX_QD, &aio_ctx) == 0);
+    bool use_aio = (sh->dev->io_mode != IO_MODE_CDB) && (nvme_aio_setup(STORM_MAX_QD, &aio_ctx) == 0);
 
     size_t max_buf = sh->dynamic_cfg.large_bs;
     if (max_buf < 1048576) max_buf = 1048576;
@@ -619,10 +620,8 @@ static void *storm_worker_entry(void *arg) {
                         break;
                     }
                 } else {
-                    off_t off = (off_t)(lba * NVME_DEFAULT_BLOCK_SIZE);
-                    ssize_t r = is_write ?
-                        pwrite(sh->dev->fd, slots[i].buf, io_size, off) :
-                        pread(sh->dev->fd, slots[i].buf, io_size, off);
+                    uint64_t off = lba * NVME_DEFAULT_BLOCK_SIZE;
+                    ssize_t r = nvme_io_sync(sh->dev, slots[i].buf, io_size, off, is_write, NULL);
                     storm_handle_completion(w, &local_cfg, &slots[i], (long)r);
                     slots[i].in_use = false;
                 }
@@ -677,7 +676,7 @@ static void run_preflight_benchmark(nvme_device_t *dev, storm_preflight_t *out, 
     uint64_t bytes = 0;
     for (int i = 0; i < iters; i++) {
         uint64_t lba = ((uint64_t)i * seq_blks) % (max_blocks >= seq_blks ? (max_blocks - seq_blks + 1) : 1);
-        if (pwrite(dev->fd, buf, seq_bs, (off_t)(lba * NVME_DEFAULT_BLOCK_SIZE)) == (ssize_t)seq_bs)
+        if (nvme_io_sync(dev, buf, seq_bs, lba * NVME_DEFAULT_BLOCK_SIZE, true, NULL) == (ssize_t)seq_bs)
             bytes += seq_bs;
     }
     double dt = (double)(nvme_now_us() - t0) / 1000000.0;
@@ -688,7 +687,7 @@ static void run_preflight_benchmark(nvme_device_t *dev, storm_preflight_t *out, 
     bytes = 0;
     for (int i = 0; i < iters; i++) {
         uint64_t lba = ((uint64_t)i * seq_blks) % (max_blocks >= seq_blks ? (max_blocks - seq_blks + 1) : 1);
-        if (pread(dev->fd, buf, seq_bs, (off_t)(lba * NVME_DEFAULT_BLOCK_SIZE)) == (ssize_t)seq_bs)
+        if (nvme_io_sync(dev, buf, seq_bs, lba * NVME_DEFAULT_BLOCK_SIZE, false, NULL) == (ssize_t)seq_bs)
             bytes += seq_bs;
     }
     dt = (double)(nvme_now_us() - t0) / 1000000.0;
@@ -700,7 +699,7 @@ static void run_preflight_benchmark(nvme_device_t *dev, storm_preflight_t *out, 
     t0 = nvme_now_us();
     for (int i = 0; i < r_iters; i++) {
         uint64_t lba = nvme_xorshift64(&rng) % max_blocks;
-        ssize_t unused = pwrite(dev->fd, buf, NVME_DEFAULT_BLOCK_SIZE, (off_t)(lba * NVME_DEFAULT_BLOCK_SIZE));
+        ssize_t unused = nvme_io_sync(dev, buf, NVME_DEFAULT_BLOCK_SIZE, lba * NVME_DEFAULT_BLOCK_SIZE, true, NULL);
         (void)unused;
     }
     dt = (double)(nvme_now_us() - t0) / 1000000.0;
@@ -709,7 +708,7 @@ static void run_preflight_benchmark(nvme_device_t *dev, storm_preflight_t *out, 
     t0 = nvme_now_us();
     for (int i = 0; i < r_iters; i++) {
         uint64_t lba = nvme_xorshift64(&rng) % max_blocks;
-        ssize_t unused = pread(dev->fd, buf, NVME_DEFAULT_BLOCK_SIZE, (off_t)(lba * NVME_DEFAULT_BLOCK_SIZE));
+        ssize_t unused = nvme_io_sync(dev, buf, NVME_DEFAULT_BLOCK_SIZE, lba * NVME_DEFAULT_BLOCK_SIZE, false, NULL);
         (void)unused;
     }
     dt = (double)(nvme_now_us() - t0) / 1000000.0;
@@ -899,7 +898,7 @@ static void run_phase1_preconditioning(storm_shared_t *sh, storm_results_t *agg_
             storm_mark_write_begin(sh, lba, blks);
             nvme_stamp_buffer(buf, bs, lba, STORM_STAMP_MAGIC, seq,
                               sh->dev->drive_id, 0, sh->dynamic_cfg.pattern, 0);
-            ssize_t r = pwrite(sh->dev->fd, buf, bs, (off_t)(lba * NVME_DEFAULT_BLOCK_SIZE));
+            ssize_t r = nvme_io_sync(sh->dev, buf, bs, lba * NVME_DEFAULT_BLOCK_SIZE, true, NULL);
             bool ok = (r == (ssize_t)bs);
             storm_mark_write_end(sh, lba, blks, seq, 0, (uint16_t)sh->dynamic_cfg.pattern, ok);
             if (ok) {
@@ -944,7 +943,7 @@ static void run_phase6_integrity_sweep(storm_shared_t *sh, int passes, storm_res
     for (int p = 0; p < passes; p++) {
         for (uint64_t lba = 0; lba + blks <= sh->total_lbas; lba += blks) {
             storm_capture_epochs(sh, lba, blks, epochs);
-            ssize_t r = pread(sh->dev->fd, buf, bs, (off_t)(lba * NVME_DEFAULT_BLOCK_SIZE));
+            ssize_t r = nvme_io_sync(sh->dev, buf, bs, lba * NVME_DEFAULT_BLOCK_SIZE, false, NULL);
             if (r != (ssize_t)bs) {
                 agg_res->io_errors++;
                 errs++;
@@ -1011,6 +1010,7 @@ int storm_run(const storm_config_t *cfg, storm_results_t *results_out) {
         fprintf(stderr, "[NVME_STORM] Failed to open %s: %s\n", cfg->device_path, strerror(-rc));
         return rc;
     }
+    nvme_device_set_io_mode(&dev, cfg->io_mode);
 
     nvme_register_signal_handlers();
     nvme_tune_system(&dev, !cfg->no_tune);
@@ -1107,6 +1107,7 @@ int storm_run(const storm_config_t *cfg, storm_results_t *results_out) {
     if (tot_resets > 0) {
         results_out->avg_reset_recovery_ms /= (double)tot_resets;
     }
+    results_out->cdb_cmds_issued = atomic_load(&dev.cdb_cmds_issued);
 
     nvme_hist_summarize(&shared.write_hist, &results_out->write_lat);
     nvme_hist_summarize(&shared.read_hist,  &results_out->read_lat);
@@ -1139,6 +1140,8 @@ int storm_write_json_report(const char *path, const storm_config_t *cfg,
     fprintf(fp, "  \"version\": \"2.0\",\n");
     fprintf(fp, "  \"passed\": %s,\n", res->passed ? "true" : "false");
     fprintf(fp, "  \"device\": \"%s\",\n", cfg->device_path);
+    fprintf(fp, "  \"io_mode\": \"%s\",\n", cfg->io_mode == IO_MODE_CDB ? "cdb" : "block");
+    fprintf(fp, "  \"implementer\": \"%s\",\n", cfg->io_mode == IO_MODE_CDB ? "nvme_scsi_implementer" : "linux_block_aio");
     fprintf(fp, "  \"mode\": \"%s\",\n",
             cfg->endurance ? "endurance" : (cfg->adaptive ? "adaptive" : "standalone"));
     fprintf(fp, "  \"threads\": %d,\n", cfg->threads);

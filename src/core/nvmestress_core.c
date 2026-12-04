@@ -12,6 +12,7 @@
 #include <sys/ioctl.h>
 #include <sys/syscall.h>
 #include <linux/fs.h>
+#include <linux/nvme_ioctl.h>
 #include <sched.h>
 #include <signal.h>
 #include <stdatomic.h>
@@ -135,17 +136,25 @@ static bool is_device_mounted(const char *path) {
 static void detect_nvme_sysfs(nvme_device_t *dev) {
     dev->numa_node = 0;
     dev->nvme_ctrl_path[0] = '\0';
+    dev->nvme_ctrl_dev[0] = '\0';
     dev->pci_bdf[0] = '\0';
 
     const char *base = strrchr(dev->path, '/');
     base = base ? base + 1 : dev->path;
 
-    /* Match nvmeXnY -> nvmeX */
+    /* Match nvmeXnY or ngXnY -> nvmeX */
     int ctrl_id = -1;
-    if (sscanf(base, "nvme%d", &ctrl_id) == 1 && ctrl_id >= 0) {
+    int ns_id = 1;
+    if ((sscanf(base, "nvme%dn%d", &ctrl_id, &ns_id) >= 1 ||
+         sscanf(base, "ng%dn%d", &ctrl_id, &ns_id) >= 1) && ctrl_id >= 0) {
         dev->is_nvme_dev = true;
+        if (ns_id >= 1 && dev->nsid == 0) {
+            dev->nsid = (uint32_t)ns_id;
+        }
         snprintf(dev->nvme_ctrl_path, sizeof(dev->nvme_ctrl_path),
                  "/sys/class/nvme/nvme%d", ctrl_id);
+        snprintf(dev->nvme_ctrl_dev, sizeof(dev->nvme_ctrl_dev),
+                 "/dev/nvme%d", ctrl_id);
 
         char numa_file[300];
         snprintf(numa_file, sizeof(numa_file), "%s/numa_node", dev->nvme_ctrl_path);
@@ -173,34 +182,55 @@ int nvme_device_open(nvme_device_t *dev, const char *path, uint16_t drive_id,
                      uint64_t sim_size_mb, bool allow_o_direct) {
     memset(dev, 0, sizeof(*dev));
     snprintf(dev->path, sizeof(dev->path), "%s", path);
+    dev->fd = -1;
+    dev->ctrl_fd = -1;
     dev->drive_id = drive_id;
+    dev->nsid = 1;
+    dev->hw_sector_size = 512; /* Default 0x200 matching Merlin nvme_scsi_implementer */
     dev->block_size = NVME_DEFAULT_BLOCK_SIZE;
     pthread_mutex_init(&dev->reset_lock, NULL);
+    pthread_mutex_init(&dev->last_cdb_lock, NULL);
 
     struct stat st;
     bool exists = (stat(path, &st) == 0);
 
-    if (exists && S_ISBLK(st.st_mode)) {
-        if (is_device_mounted(path)) {
+    if (exists && (S_ISBLK(st.st_mode) || S_ISCHR(st.st_mode))) {
+        if (S_ISBLK(st.st_mode) && is_device_mounted(path)) {
             fprintf(stderr, "[ERROR] Refusing to run destructive I/O on mounted block device: %s\n", path);
             return -EBUSY;
         }
-        dev->is_block_dev = true;
-        int flags = O_RDWR | (allow_o_direct ? O_DIRECT : 0);
+        dev->is_block_dev = S_ISBLK(st.st_mode);
+        dev->is_char_dev  = S_ISCHR(st.st_mode);
+        int flags = O_RDWR | ((allow_o_direct && dev->is_block_dev) ? O_DIRECT : 0);
         dev->fd = open(path, flags);
         if (dev->fd < 0 && allow_o_direct) {
             flags = O_RDWR;
             dev->fd = open(path, flags);
             dev->use_o_direct = false;
         } else {
-            dev->use_o_direct = allow_o_direct;
+            dev->use_o_direct = allow_o_direct && dev->is_block_dev;
         }
         if (dev->fd < 0) return -errno;
 
+        int nsid_rc = ioctl(dev->fd, NVME_IOCTL_ID);
+        if (nsid_rc > 0) {
+            dev->nsid = (uint32_t)nsid_rc;
+        }
+
+        int ssz = 0;
+        if (dev->is_block_dev && ioctl(dev->fd, BLKSSZGET, &ssz) == 0 && (ssz == 512 || ssz == 4096)) {
+            dev->hw_sector_size = (uint32_t)ssz;
+        }
+
         uint64_t blk_bytes = 0;
-        if (ioctl(dev->fd, BLKGETSIZE64, &blk_bytes) < 0) {
-            close(dev->fd);
-            return -errno;
+        if (dev->is_block_dev) {
+            if (ioctl(dev->fd, BLKGETSIZE64, &blk_bytes) < 0) {
+                close(dev->fd);
+                return -errno;
+            }
+        } else {
+            /* For /dev/ngXnY char devices, default to 4 GiB active window unless sim_size_mb set */
+            blk_bytes = (sim_size_mb > 0 ? sim_size_mb : 4096ULL) * 1024ULL * 1024ULL;
         }
         /* Cap active test window on multi-TB drives so per-4K verification table stays bounded in RAM.
          * Default active window cap on block devices is 4 GiB (1M 4KiB blocks = 24 MiB RAM per drive),
@@ -208,9 +238,13 @@ int nvme_device_open(nvme_device_t *dev, const char *path, uint16_t drive_id,
         uint64_t max_win_bytes = (sim_size_mb > 0 ? sim_size_mb : 4096ULL) * 1024ULL * 1024ULL;
         dev->size_bytes = (blk_bytes > max_win_bytes) ? max_win_bytes : blk_bytes;
         detect_nvme_sysfs(dev);
+        if (dev->nvme_ctrl_dev[0] != '\0') {
+            dev->ctrl_fd = open(dev->nvme_ctrl_dev, O_RDWR);
+        }
     } else {
         /* Regular file / simulation backend */
         dev->is_block_dev = false;
+        dev->is_char_dev = false;
         dev->is_nvme_dev = false;
         uint64_t target_bytes = (sim_size_mb > 0 ? sim_size_mb : 64ULL) * 1024ULL * 1024ULL;
         if (exists && S_ISREG(st.st_mode) && st.st_size > 0 && sim_size_mb == 0) {
@@ -239,15 +273,62 @@ int nvme_device_open(nvme_device_t *dev, const char *path, uint16_t drive_id,
     return 0;
 }
 
+void nvme_device_set_io_mode(nvme_device_t *dev, nvme_io_mode_t mode) {
+    if (!dev) return;
+    dev->io_mode = mode;
+}
+
 void nvme_device_close(nvme_device_t *dev) {
+    if (dev->ctrl_fd >= 0) {
+        close(dev->ctrl_fd);
+        dev->ctrl_fd = -1;
+    }
     if (dev->fd >= 0) {
         close(dev->fd);
         dev->fd = -1;
     }
+    pthread_mutex_destroy(&dev->last_cdb_lock);
     pthread_mutex_destroy(&dev->reset_lock);
 }
 
 int nvme_device_trim(nvme_device_t *dev, uint64_t offset_bytes, uint64_t len_bytes) {
+    if (dev->io_mode == IO_MODE_CDB && (dev->is_block_dev || dev->is_char_dev || dev->is_nvme_dev)) {
+        /* Construct 16-byte SCSI UNMAP (0x42) CDB & translate to NVMe Dataset Management (opcode 0x09) */
+        uint32_t hw_ssz = dev->hw_sector_size ? dev->hw_sector_size : 512;
+        uint64_t slba_hw = offset_bytes / hw_ssz;
+        uint32_t nlb_hw  = (uint32_t)(len_bytes / hw_ssz);
+        if (nlb_hw < 1) nlb_hw = 1;
+
+        nvme_cdb_cmd_t cdb_cmd;
+        nvme_build_scsi_cdb16(0x42, slba_hw, nlb_hw, dev->nsid, 16, &cdb_cmd);
+        atomic_fetch_add_explicit(&dev->cdb_cmds_issued, 1, memory_order_relaxed);
+
+        /* NVMe Dataset Management range definition (16 bytes: Context Attributes, NLB, SLBA) */
+        struct {
+            uint32_t cattr;
+            uint32_t nlb;
+            uint64_t slba;
+        } dsm_range = {
+            .cattr = 0,
+            .nlb   = nlb_hw,
+            .slba  = slba_hw
+        };
+
+        struct nvme_passthru_cmd cmd;
+        memset(&cmd, 0, sizeof(cmd));
+        cmd.opcode     = 0x09; /* NVMe NVM Command Set: Dataset Management */
+        cmd.nsid       = dev->nsid ? dev->nsid : 1;
+        cmd.addr       = (uint64_t)(uintptr_t)&dsm_range;
+        cmd.data_len   = sizeof(dsm_range);
+        cmd.cdw10      = 0;        /* NR = 0 (1 range) */
+        cmd.cdw11      = 0x04;     /* AD = Attribute Deallocate (bit 2) */
+        cmd.timeout_ms = 10000;
+
+        if (ioctl(dev->fd, NVME_IOCTL_IO_CMD, &cmd) == 0) {
+            return 0;
+        }
+        /* Fall through to BLKDISCARD if passthru DSM is unsupported */
+    }
     if (dev->is_block_dev) {
         uint64_t range[2] = { offset_bytes, len_bytes };
         if (ioctl(dev->fd, BLKDISCARD, &range) < 0) {
@@ -262,6 +343,148 @@ int nvme_device_trim(nvme_device_t *dev, uint64_t offset_bytes, uint64_t len_byt
         }
         return 0;
     }
+}
+
+/* ============================================================================
+ * 3b. Direct CDB & NVMe Passthrough Engine (nvme_scsi_implementer compatible)
+ * ============================================================================ */
+
+void nvme_build_scsi_cdb16(uint8_t opcode_scsi, uint64_t slba_hw, uint32_t transfer_blocks_hw,
+                           uint32_t nsid, uint32_t data_len, nvme_cdb_cmd_t *cmd_out) {
+    if (!cmd_out) return;
+    memset(cmd_out, 0, sizeof(*cmd_out));
+    if (transfer_blocks_hw < 1) transfer_blocks_hw = 1;
+
+    /* 16-Byte SCSI CDB construction (READ(16)=0x88, WRITE(16)=0x8A, UNMAP=0x42)
+     * Byte 0     : SCSI Opcode (0x88 or 0x8A)
+     * Byte 1     : Flags (0x00)
+     * Bytes 2..9 : 64-bit Starting LBA (Big-Endian)
+     * Bytes 10..13: 32-bit Transfer Length in blocks (Big-Endian)
+     * Byte 14    : Group Number (0x00)
+     * Byte 15    : Control (0x00)
+     */
+    cmd_out->cdb[0]  = opcode_scsi;
+    cmd_out->cdb[1]  = 0x00;
+    cmd_out->cdb[2]  = (uint8_t)((slba_hw >> 56) & 0xFF);
+    cmd_out->cdb[3]  = (uint8_t)((slba_hw >> 48) & 0xFF);
+    cmd_out->cdb[4]  = (uint8_t)((slba_hw >> 40) & 0xFF);
+    cmd_out->cdb[5]  = (uint8_t)((slba_hw >> 32) & 0xFF);
+    cmd_out->cdb[6]  = (uint8_t)((slba_hw >> 24) & 0xFF);
+    cmd_out->cdb[7]  = (uint8_t)((slba_hw >> 16) & 0xFF);
+    cmd_out->cdb[8]  = (uint8_t)((slba_hw >> 8)  & 0xFF);
+    cmd_out->cdb[9]  = (uint8_t)(slba_hw & 0xFF);
+    cmd_out->cdb[10] = (uint8_t)((transfer_blocks_hw >> 24) & 0xFF);
+    cmd_out->cdb[11] = (uint8_t)((transfer_blocks_hw >> 16) & 0xFF);
+    cmd_out->cdb[12] = (uint8_t)((transfer_blocks_hw >> 8)  & 0xFF);
+    cmd_out->cdb[13] = (uint8_t)(transfer_blocks_hw & 0xFF);
+    cmd_out->cdb[14] = 0x00;
+    cmd_out->cdb[15] = 0x00;
+
+    snprintf(cmd_out->cdb_hex, sizeof(cmd_out->cdb_hex),
+             "%02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x",
+             cmd_out->cdb[0],  cmd_out->cdb[1],  cmd_out->cdb[2],  cmd_out->cdb[3],
+             cmd_out->cdb[4],  cmd_out->cdb[5],  cmd_out->cdb[6],  cmd_out->cdb[7],
+             cmd_out->cdb[8],  cmd_out->cdb[9],  cmd_out->cdb[10], cmd_out->cdb[11],
+             cmd_out->cdb[12], cmd_out->cdb[13], cmd_out->cdb[14], cmd_out->cdb[15]);
+
+    /* Translate SCSI CDB(16) -> 64-byte NVMe Submission Queue Entry (nvme_scsi_implementer) */
+    if (opcode_scsi == 0x8A) {
+        cmd_out->nvme_opcode = 0x01; /* NVMe Write */
+    } else if (opcode_scsi == 0x88) {
+        cmd_out->nvme_opcode = 0x02; /* NVMe Read */
+    } else {
+        cmd_out->nvme_opcode = 0x09; /* NVMe Dataset Management */
+    }
+
+    cmd_out->nsid       = (nsid > 0) ? nsid : 1;
+    cmd_out->slba       = slba_hw;
+    cmd_out->nlb        = (transfer_blocks_hw - 1) & 0xFFFFU;
+    cmd_out->cdw10      = (uint32_t)(slba_hw & 0xFFFFFFFFULL);
+    cmd_out->cdw11      = (uint32_t)((slba_hw >> 32) & 0xFFFFFFFFULL);
+    cmd_out->cdw12      = cmd_out->nlb;
+    cmd_out->data_len   = data_len;
+    cmd_out->timeout_ms = 10000; /* 10s I/O timeout matching Chameleon wait_command_completion */
+    cmd_out->status     = 0;
+}
+
+ssize_t nvme_cdb_passthru_io(nvme_device_t *dev, void *buf, size_t io_size,
+                             uint64_t offset_bytes, bool is_write, nvme_cdb_cmd_t *cmd_trace_out) {
+    uint32_t hw_ssz = (dev && dev->hw_sector_size > 0) ? dev->hw_sector_size : 512;
+    uint64_t slba_hw = offset_bytes / hw_ssz;
+    uint32_t transfer_blocks_hw = (uint32_t)(io_size / hw_ssz);
+    if (transfer_blocks_hw < 1) transfer_blocks_hw = 1;
+
+    nvme_cdb_cmd_t local_cmd;
+    nvme_cdb_cmd_t *cptr = cmd_trace_out ? cmd_trace_out : &local_cmd;
+    uint8_t scsi_op = is_write ? 0x8A : 0x88; /* WRITE(16)=0x8A, READ(16)=0x88 */
+
+    nvme_build_scsi_cdb16(scsi_op, slba_hw, transfer_blocks_hw,
+                          dev ? dev->nsid : 1, (uint32_t)io_size, cptr);
+
+    if (dev) {
+        atomic_fetch_add_explicit(&dev->cdb_cmds_issued, 1, memory_order_relaxed);
+    }
+
+    /* When running against a real NVMe block or character device (/dev/nvmeXnY or /dev/ngXnY),
+     * submit the 64-byte NVMe command directly via ioctl(fd, NVME_IOCTL_IO_CMD). */
+    if (dev && (dev->is_block_dev || dev->is_char_dev || dev->is_nvme_dev)) {
+        struct nvme_passthru_cmd nvme_cmd;
+        memset(&nvme_cmd, 0, sizeof(nvme_cmd));
+        nvme_cmd.opcode     = cptr->nvme_opcode;
+        nvme_cmd.flags      = 0x00;
+        nvme_cmd.nsid       = cptr->nsid;
+        nvme_cmd.addr       = (uint64_t)(uintptr_t)buf;
+        nvme_cmd.data_len   = cptr->data_len;
+        nvme_cmd.cdw10      = cptr->cdw10;
+        nvme_cmd.cdw11      = cptr->cdw11;
+        nvme_cmd.cdw12      = cptr->cdw12;
+        nvme_cmd.timeout_ms = cptr->timeout_ms;
+
+        int rc = ioctl(dev->fd, NVME_IOCTL_IO_CMD, &nvme_cmd);
+        if (rc < 0) {
+            cptr->status = -errno;
+            atomic_fetch_add_explicit(&dev->cdb_ioctl_errors, 1, memory_order_relaxed);
+            pthread_mutex_lock(&dev->last_cdb_lock);
+            dev->last_error_cdb = *cptr;
+            pthread_mutex_unlock(&dev->last_cdb_lock);
+            return -1;
+        }
+        if (nvme_cmd.result != 0 && rc > 0) {
+            cptr->status = rc;
+            atomic_fetch_add_explicit(&dev->cdb_ioctl_errors, 1, memory_order_relaxed);
+            pthread_mutex_lock(&dev->last_cdb_lock);
+            dev->last_error_cdb = *cptr;
+            pthread_mutex_unlock(&dev->last_cdb_lock);
+            return -1;
+        }
+        return (ssize_t)io_size;
+    }
+
+    /* Simulation regular file backend: CDB & NVMe SQE are constructed and traced identically,
+     * and the data payload is read/written to the backing file at the translated byte offset. */
+    ssize_t res = is_write ?
+        pwrite(dev->fd, buf, io_size, (off_t)offset_bytes) :
+        pread(dev->fd, buf, io_size, (off_t)offset_bytes);
+    if (res != (ssize_t)io_size) {
+        cptr->status = (res < 0) ? -errno : -EIO;
+        if (dev) {
+            atomic_fetch_add_explicit(&dev->cdb_ioctl_errors, 1, memory_order_relaxed);
+            pthread_mutex_lock(&dev->last_cdb_lock);
+            dev->last_error_cdb = *cptr;
+            pthread_mutex_unlock(&dev->last_cdb_lock);
+        }
+    }
+    return res;
+}
+
+ssize_t nvme_io_sync(nvme_device_t *dev, void *buf, size_t io_size,
+                     uint64_t offset_bytes, bool is_write, nvme_cdb_cmd_t *cmd_trace_out) {
+    if (dev && dev->io_mode == IO_MODE_CDB) {
+        return nvme_cdb_passthru_io(dev, buf, io_size, offset_bytes, is_write, cmd_trace_out);
+    }
+    return is_write ?
+        pwrite(dev->fd, buf, io_size, (off_t)offset_bytes) :
+        pread(dev->fd, buf, io_size, (off_t)offset_bytes);
 }
 
 static int write_sysfs_str(const char *path, const char *val) {
@@ -288,7 +511,18 @@ int nvme_device_trigger_reset(nvme_device_t *dev, nvme_reset_type_t reset_type) 
             char reset_path[300], state_path[300], state_buf[64];
             snprintf(reset_path, sizeof(reset_path), "%s/reset_controller", dev->nvme_ctrl_path);
             snprintf(state_path, sizeof(state_path), "%s/state", dev->nvme_ctrl_path);
-            rc = write_sysfs_str(reset_path, "1\n");
+
+            /* In CDB passthrough mode (or when controller char device /dev/nvmeX is open),
+             * issue direct NVME_IOCTL_RESET matching Chameleon's _do_sync_command, falling back to sysfs */
+            int reset_fd = (dev->ctrl_fd >= 0) ? dev->ctrl_fd : dev->fd;
+            if (dev->io_mode == IO_MODE_CDB && reset_fd >= 0) {
+                if (ioctl(reset_fd, NVME_IOCTL_RESET) < 0) {
+                    rc = write_sysfs_str(reset_path, "1\n");
+                }
+            } else {
+                rc = write_sysfs_str(reset_path, "1\n");
+            }
+
             /* Poll up to 20 seconds (1000 x 20ms) matching Merlin's "Queue not ready after 20 seconds" check */
             bool recovered = false;
             for (int i = 0; i < 1000; i++) {
@@ -446,6 +680,18 @@ void nvme_stamp_buffer(void *buf, size_t io_size, uint64_t start_lba,
         uint64_t lba = start_lba + b;
 
         fill_4k_payload(blk, lba, seq, pattern);
+
+        /* Also stamp 512-byte sub-sectors (sectors 1..7 inside each 4K block) at Merlin's
+         * exact offsets (0x10 = sn_stamp, 0x30 = slba_stamp, 0x40 = time_stamp every 0x200 bytes)
+         * before computing payload_crc so both 512B hardware sector stamps and 4K CRC verification hold. */
+        for (size_t sec = 1; sec < 8; sec++) {
+            uint8_t *sec_ptr = blk + sec * 512;
+            uint64_t hw_slba_512 = (lba * 8ULL) + sec;
+            uint64_t sn_tag = ((uint64_t)drive_id << 48) | ((uint64_t)thread_id << 32) | (seq & 0xFFFFFFFFULL);
+            memcpy(sec_ptr + 0x10, &sn_tag, sizeof(uint64_t));
+            memcpy(sec_ptr + 0x30, &hw_slba_512, sizeof(uint64_t));
+            memcpy(sec_ptr + 0x40, &now, sizeof(uint64_t));
+        }
 
         nvme_block_stamp_t *hdr = (nvme_block_stamp_t *)blk;
         hdr->magic        = magic;

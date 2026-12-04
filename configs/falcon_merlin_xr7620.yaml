@@ -49,6 +49,7 @@ devices:
 
 parameters:
   duration_sec: 1200         # 20 minutes (2 synchronized reset waves at 600s interval, or override with -t / --reset-interval)
+  io_mode: "cdb"             # Direct 16-byte SCSI CDB -> NVME_IOCTL_IO_CMD passthrough (nvme_scsi_implementer)
   preset: "custom"
   num_segments: 16
   num_threads: 20            # 19 Read/Write worker threads + 1 dedicated Overlay Read thread per drive

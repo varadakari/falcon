@@ -66,6 +66,7 @@ typedef struct {
 
     /* Thresholds & flags */
     uint64_t          lat_limit_us;      /* --lat-limit-us */
+    nvme_io_mode_t    io_mode;           /* IO_MODE_BLOCK or IO_MODE_CDB */
     bool              no_tune;           /* --no-tune */
     bool              fast_sim;          /* --fast-sim */
     bool              inject_corrupt_test;
@@ -120,6 +121,7 @@ typedef struct {
     uint64_t             small_bs_ios;
     uint64_t             normal_bs_ios;
     uint64_t             large_bs_ios;
+    uint64_t             cdb_cmds_issued;
 
     /* 4 Anomaly Categories */
     uint64_t             lat_violations;

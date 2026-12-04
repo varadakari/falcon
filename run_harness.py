@@ -105,6 +105,11 @@ def main(argv: list[str] | None = None) -> int:
         help="Override stress tool ('falcon' or 'nvme_storm')",
     )
     parser.add_argument(
+        "--io-mode",
+        choices=["block", "cdb"],
+        help="I/O submission path: 'block' (Linux AIO/pread/pwrite) or 'cdb' (Direct 16B SCSI CDB -> NVME_IOCTL_IO_CMD passthrough)",
+    )
+    parser.add_argument(
         "--sequential",
         action="store_true",
         help="Run across devices sequentially instead of in parallel",
@@ -129,6 +134,7 @@ def main(argv: list[str] | None = None) -> int:
         cli_parallel=False if args.sequential else None,
         cli_nvme_resets=args.nvme_resets,
         cli_reset_interval_sec=args.reset_interval,
+        cli_io_mode=args.io_mode,
     )
 
     report = harness.execute()

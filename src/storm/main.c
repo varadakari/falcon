@@ -42,6 +42,7 @@ static void print_usage(const char *prog) {
     printf("  --sweep-passes <N>           Full-capacity integrity sweep passes in Phase 6 (default: 1)\n\n");
     printf("System, Simulation & Reporting:\n");
     printf("  --lat-limit-us <us>          SLA latency violation threshold in microseconds (default: 50000)\n");
+    printf("  --io-mode <block|cdb>        I/O path: 'block' (AIO/pread) or 'cdb' (Direct CDB / NVMe passthru ioctl)\n");
     printf("  --no-tune                    Skip automatic sysfs/kernel tuning\n");
     printf("  --sim-size <MB>              Simulation backing file size in MiB (default: 64)\n");
     printf("  --fast-sim                   Fast simulation scaling for CI/functional tests\n");
@@ -63,6 +64,7 @@ int main(int argc, char **argv) {
         OPT_PCIE_RESETS,
         OPT_SWEEP_PASSES,
         OPT_LAT_LIMIT,
+        OPT_IO_MODE,
         OPT_NO_TUNE,
         OPT_NO_VERIFY,
         OPT_SIM_SIZE,
@@ -103,6 +105,7 @@ int main(int argc, char **argv) {
         {"pcie-resets",         required_argument, 0, OPT_PCIE_RESETS},
         {"sweep-passes",        required_argument, 0, OPT_SWEEP_PASSES},
         {"lat-limit-us",        required_argument, 0, OPT_LAT_LIMIT},
+        {"io-mode",             required_argument, 0, OPT_IO_MODE},
         {"no-tune",             no_argument,       0, OPT_NO_TUNE},
         {"no-verify",           no_argument,       0, OPT_NO_VERIFY},
         {"sim-size",            required_argument, 0, OPT_SIM_SIZE},
@@ -146,6 +149,10 @@ int main(int argc, char **argv) {
             case OPT_PCIE_RESETS:    cfg.pcie_resets         = atoi(optarg); break;
             case OPT_SWEEP_PASSES:   cfg.sweep_passes        = atoi(optarg); break;
             case OPT_LAT_LIMIT:      cfg.lat_limit_us        = strtoull(optarg, NULL, 10); break;
+            case OPT_IO_MODE:
+                cfg.io_mode = (strcmp(optarg, "cdb") == 0 || strcmp(optarg, "passthru") == 0)
+                              ? IO_MODE_CDB : IO_MODE_BLOCK;
+                break;
             case OPT_NO_TUNE:        cfg.no_tune             = true; break;
             case OPT_NO_VERIFY:      cfg.verify              = false; break;
             case OPT_SIM_SIZE:       cfg.sim_size_mb         = strtoull(optarg, NULL, 10); break;
@@ -172,7 +179,9 @@ int main(int argc, char **argv) {
         printf("================================================================================\n");
         printf(" NVMe STORM v2.0 — Multi-Threaded | Linux AIO | Direct I/O | NAND-Aware\n");
         printf("================================================================================\n");
-        printf(" Target        : %s\n", cfg.device_path);
+        printf(" Target        : %s (IO Mode: %s)\n",
+               cfg.device_path,
+               cfg.io_mode == IO_MODE_CDB ? "CDB / NVMe Passthrough [nvme_scsi_implementer]" : "Block / Kernel AIO");
         printf(" Mode          : %s (Threads=%d, Initial QD=%d/thread)\n",
                cfg.endurance ? "6-PHASE ENDURANCE" :
                (cfg.adaptive ? "5-STAGE ADAPTIVE LATENCY-HUNTING" : "STANDALONE STRESS"),

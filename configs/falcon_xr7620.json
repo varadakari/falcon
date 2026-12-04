@@ -35,6 +35,7 @@
   ],
   "parameters": {
     "duration_sec": 60,
+    "io_mode": "cdb",
     "preset": "diagram",
     "num_threads": 16,
     "blue_pct": 50,

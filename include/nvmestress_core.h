@@ -5,6 +5,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <stdbool.h>
+#include <sys/types.h>
 #include <pthread.h>
 #include <linux/aio_abi.h>
 
@@ -30,6 +31,28 @@ typedef enum {
     RESET_NVME = 1,
     RESET_PCIE = 2
 } nvme_reset_type_t;
+
+/* Command Submission / Implementer Mode */
+typedef enum {
+    IO_MODE_BLOCK = 0, /* Standard Linux block layer (pread/pwrite + Kernel AIO) */
+    IO_MODE_CDB   = 1  /* Direct CDB -> NVMe Passthrough (nvme_scsi_implementer style via NVME_IOCTL_IO_CMD / NVME_IOCTL_RESET) */
+} nvme_io_mode_t;
+
+/* 16-byte SCSI CDB -> 64-byte NVMe Submission Queue Entry descriptor (matches Chameleon nvme_scsi_implementer) */
+typedef struct {
+    uint8_t  cdb[16];          /* 16-byte SCSI CDB: 0x88 READ(16), 0x8A WRITE(16), 0x42 UNMAP */
+    char     cdb_hex[56];      /* Formatted "88 00 00 00 00 05 a3 8a 0f a7 00 00 00 79 00 00" */
+    uint8_t  nvme_opcode;      /* 0x02 Read, 0x01 Write, 0x09 Dataset Management */
+    uint32_t nsid;             /* Namespace ID (default 1) */
+    uint64_t slba;             /* Starting hardware LBA */
+    uint32_t nlb;              /* 0-based number of logical blocks (cdw12 & 0xFFFF) */
+    uint32_t cdw10;            /* Lower 32 bits of SLBA */
+    uint32_t cdw11;            /* Upper 32 bits of SLBA */
+    uint32_t cdw12;            /* NLB (0-based) | flags */
+    uint32_t data_len;         /* Transfer length in bytes */
+    uint32_t timeout_ms;       /* Command timeout in ms (10000ms for I/O, 30000ms for Admin/Reset) */
+    int      status;           /* NVMe completion status / errno */
+} nvme_cdb_cmd_t;
 
 /* 64-byte deterministic sector/block stamp header */
 typedef struct __attribute__((packed)) {
@@ -62,16 +85,28 @@ typedef struct {
 typedef struct {
     char     path[512];
     int      fd;
+    int      ctrl_fd;          /* Controller character device fd (/dev/nvmeX) for direct NVME_IOCTL_RESET / Admin */
     uint16_t drive_id;
     bool     is_block_dev;
+    bool     is_char_dev;      /* True if path is /dev/ngXnY or /dev/nvmeX char device */
     bool     is_nvme_dev;
     bool     use_o_direct;
+    nvme_io_mode_t io_mode;    /* IO_MODE_BLOCK or IO_MODE_CDB */
+    uint32_t nsid;             /* NVMe Namespace ID (queried via NVME_IOCTL_ID, default 1) */
+    uint32_t hw_sector_size;   /* Hardware logical block size in bytes (512 or 4096, matching log 0x200) */
     uint64_t size_bytes;
     uint64_t block_size;       /* Logical block size (norm. 4096 for stress) */
     uint64_t num_blocks;       /* size_bytes / 4096 */
     int      numa_node;
     char     nvme_ctrl_path[256]; /* e.g., /sys/class/nvme/nvme0 */
+    char     nvme_ctrl_dev[64];   /* e.g., /dev/nvme0 */
     char     pci_bdf[64];         /* e.g., 0000:01:00.0 */
+
+    /* CDB / Passthrough telemetry */
+    _Atomic uint64_t cdb_cmds_issued;
+    _Atomic uint64_t cdb_ioctl_errors;
+    pthread_mutex_t  last_cdb_lock;
+    nvme_cdb_cmd_t   last_error_cdb;
 
     /* Reset simulation & tracking */
     _Atomic bool     reset_in_progress;
@@ -121,6 +156,7 @@ uint64_t nvme_rand_range(uint64_t *state, uint64_t min_val, uint64_t max_val);
 /* Device lifecycle & tuning */
 int  nvme_device_open(nvme_device_t *dev, const char *path, uint16_t drive_id,
                       uint64_t sim_size_mb, bool allow_o_direct);
+void nvme_device_set_io_mode(nvme_device_t *dev, nvme_io_mode_t mode);
 void nvme_device_close(nvme_device_t *dev);
 int  nvme_device_trim(nvme_device_t *dev, uint64_t offset_bytes, uint64_t len_bytes);
 int  nvme_device_trigger_reset(nvme_device_t *dev, nvme_reset_type_t reset_type);
@@ -128,6 +164,14 @@ void nvme_register_signal_handlers(void);
 bool nvme_consume_external_reset_request(void);
 int  nvme_pin_thread_to_numa(int numa_node, int thread_idx);
 int  nvme_tune_system(nvme_device_t *dev, bool enable);
+
+/* Direct CDB & NVMe Passthrough Engine (nvme_scsi_implementer compatible) */
+void    nvme_build_scsi_cdb16(uint8_t opcode_scsi, uint64_t slba_hw, uint32_t transfer_blocks_hw,
+                              uint32_t nsid, uint32_t data_len, nvme_cdb_cmd_t *cmd_out);
+ssize_t nvme_cdb_passthru_io(nvme_device_t *dev, void *buf, size_t io_size,
+                             uint64_t offset_bytes, bool is_write, nvme_cdb_cmd_t *cmd_trace_out);
+ssize_t nvme_io_sync(nvme_device_t *dev, void *buf, size_t io_size,
+                     uint64_t offset_bytes, bool is_write, nvme_cdb_cmd_t *cmd_trace_out);
 
 /* Buffer & Stamp / Verification engine */
 void *nvme_alloc_aligned(size_t size_bytes);

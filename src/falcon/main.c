@@ -30,6 +30,7 @@ static void print_usage(const char *prog) {
     printf("  --no-verify                  Disable data verification\n");
     printf("  --bus-resets <N>             Inject N controller/bus resets during run (default: 0)\n");
     printf("  --reset-type <nvme|pcie>     Bus reset mechanism (default: nvme)\n");
+    printf("  --io-mode <block|cdb>        I/O path: 'block' (AIO/pread) or 'cdb' (Direct CDB / NVMe passthru ioctl)\n");
     printf("  --sim-size <MB>              Simulation file size in MiB if path is not a block dev (default: 64)\n");
     printf("  --json-out <file>            Write structured JSON test report & per-segment telemetry\n");
     printf("  --inject-corrupt-test        Inject 1 deliberate bit-flip to self-test miscompare detection\n");
@@ -64,6 +65,7 @@ int main(int argc, char **argv) {
         OPT_NO_VERIFY,
         OPT_BUS_RESETS,
         OPT_RESET_TYPE,
+        OPT_IO_MODE,
         OPT_SIM_SIZE,
         OPT_JSON_OUT,
         OPT_INJECT_CORRUPT
@@ -93,6 +95,7 @@ int main(int argc, char **argv) {
         {"no-verify",           no_argument,       0, OPT_NO_VERIFY},
         {"bus-resets",          required_argument, 0, OPT_BUS_RESETS},
         {"reset-type",          required_argument, 0, OPT_RESET_TYPE},
+        {"io-mode",             required_argument, 0, OPT_IO_MODE},
         {"sim-size",            required_argument, 0, OPT_SIM_SIZE},
         {"json-out",            required_argument, 0, OPT_JSON_OUT},
         {"inject-corrupt-test", no_argument,       0, OPT_INJECT_CORRUPT},
@@ -143,6 +146,10 @@ int main(int argc, char **argv) {
             case OPT_RESET_TYPE:
                 cfg.reset_type = (strcmp(optarg, "pcie") == 0) ? RESET_PCIE : RESET_NVME;
                 break;
+            case OPT_IO_MODE:
+                cfg.io_mode = (strcmp(optarg, "cdb") == 0 || strcmp(optarg, "passthru") == 0)
+                              ? IO_MODE_CDB : IO_MODE_BLOCK;
+                break;
             case OPT_SIM_SIZE:   cfg.sim_size_mb = strtoull(optarg, NULL, 10); break;
             case OPT_JSON_OUT:   snprintf(cfg.json_out, sizeof(cfg.json_out), "%s", optarg); break;
             case OPT_INJECT_CORRUPT: cfg.inject_corrupt_test = true; break;
@@ -166,7 +173,9 @@ int main(int argc, char **argv) {
         printf("================================================================================\n");
         printf(" FALCON I/O WORKLOAD SUITE — Multi-Segment Collision & Overlay Stress\n");
         printf("================================================================================\n");
-        printf(" Target        : %s\n", cfg.device_path);
+        printf(" Target        : %s (IO Mode: %s)\n",
+               cfg.device_path,
+               cfg.io_mode == IO_MODE_CDB ? "CDB / NVMe Passthrough [nvme_scsi_implementer]" : "Block / Kernel AIO");
         printf(" Preset        : %s (%d LBA segments, duration=%us)\n",
                cfg.preset, cfg.num_segments, cfg.duration_sec);
         printf(" Verification  : %s (Pattern=%d, Bus Resets=%d)\n",

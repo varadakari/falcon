@@ -8,9 +8,11 @@ High-concurrency C11 + Python NVMe stress-testing and data integrity verificatio
 
 1. **Falcon Workload Suite (`bin/falcon`)**:
    - **16-Segment LBA Partitioning** with simultaneous **Blue** (Sequential Up/Down), **Red** (Random R/W), and **Green** (Overlay Read) archetypes.
-   - **Linux Kernel AIO (`io_submit`/`io_getevents`) + Sync (`pread`/`pwrite`)** with `O_DIRECT` DMA-aligned buffers.
-   - **64-Byte Cryptographic Sector Stamp & Atomic LBA Generation Table**: Detects silent data corruption, stale reads, torn writes, and misdirected writes on the fly.
-   - **In-Band & Synchronized NVMe Controller Resets**: Triggers `/sys/class/nvme/nvmeX/reset_controller`, enforces a 20-second `"live"` queue readiness check, and transparently re-establishes block descriptors under active I/O.
+   - **Direct CDB / NVMe Passthrough (`--io-mode cdb`) & Linux Kernel AIO (`--io-mode block`)**:
+     - `cdb` mode (`nvme_scsi_implementer`): Constructs 16-byte SCSI CDBs (`READ(16) = 0x88`, `WRITE(16) = 0x8A`, `UNMAP = 0x42`), translates them into 64-byte NVMe Submission Queue Entries (`opcode 0x02`/`0x01`/`0x09`, `cdw10` lower SLBA, `cdw11` upper SLBA, `cdw12 = NLB - 1`), and submits them directly to `/dev/nvmeXnY` or `/dev/ngXnY` via `ioctl(fd, NVME_IOCTL_IO_CMD)` and `ioctl(ctrl_fd, NVME_IOCTL_RESET)`.
+     - `block` mode: Uses Linux Kernel AIO (`io_submit`/`io_getevents`) + `pread`/`pwrite` with `O_DIRECT`.
+   - **64-Byte Cryptographic Sector Stamp, 512B Sub-Sector Stamps (`0x10`/`0x30`/`0x40`), & Atomic LBA Generation Table**: Detects silent data corruption, stale reads, torn writes, and misdirected writes on the fly.
+   - **In-Band & Synchronized NVMe Controller Resets**: Issues `NVME_IOCTL_RESET` / `/sys/class/nvme/nvmeX/reset_controller`, enforces a 20-second `"live"` queue readiness check, and transparently re-establishes descriptors under active I/O.
 
 2. **NVMe Storm v2.0 (`bin/nvme_storm`)**:
    - **Probabilistic Per-I/O Decision Tree**: Mixes 4K/64K/128K/1M block sizes, Sync/Async paths, inter-command micro-pauses, LBA skips, and TRIM/Deallocate (`BLKDISCARD`).
@@ -37,8 +39,8 @@ make test
 # Run Falcon across all 18 Tsecond drives using YAML or JSON spec
 sudo ./run_harness.py -c configs/falcon_xr7620.yaml -o xr7620_report.json
 
-# Reproduce the Merlin XR7620 simultaneous periodic reset storm (e.g. reset all drives every 30s for 5 mins)
-sudo ./run_harness.py -c configs/falcon_merlin_xr7620.yaml -t 300 --reset-interval 30 -o xr7620_repro.json
+# Reproduce the Merlin XR7620 simultaneous periodic reset storm using direct CDB passthrough (reset all drives every 30s for 5 mins)
+sudo ./run_harness.py -c configs/falcon_merlin_xr7620.yaml --io-mode cdb -t 300 --reset-interval 30 -o xr7620_repro.json
 
 # Run on specific drives with custom duration and reset count
 sudo ./run_harness.py -c configs/falcon_xr7620.yaml -d /dev/nvme0n1 /dev/nvme1n1 -t 120 -r 4

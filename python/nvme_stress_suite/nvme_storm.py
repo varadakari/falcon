@@ -57,6 +57,7 @@ class StormConfig:
     pcie_resets: int = 2
     sweep_passes: int = 1
     lat_limit_us: int = 50000
+    io_mode: str = "block"    # 'block' or 'cdb'
     no_tune: bool = True
     sim_size_mb: int = 64
     fast_sim: bool = False
@@ -90,6 +91,7 @@ class StormConfig:
             "--pcie-resets", str(self.pcie_resets),
             "--sweep-passes", str(self.sweep_passes),
             "--lat-limit-us", str(self.lat_limit_us),
+            "--io-mode", str(self.io_mode),
             "--sim-size", str(self.sim_size_mb),
             "--json-out", str(json_out_path),
         ]
@@ -207,6 +209,7 @@ class _CStormConfig(ctypes.Structure):
         ("pcie_resets", ctypes.c_int),
         ("sweep_passes", ctypes.c_int),
         ("lat_limit_us", ctypes.c_uint64),
+        ("io_mode", ctypes.c_int),
         ("no_tune", ctypes.c_bool),
         ("fast_sim", ctypes.c_bool),
         ("inject_corrupt_test", ctypes.c_bool),
@@ -297,6 +300,7 @@ class StormRunner:
         c_cfg.pcie_resets = config.pcie_resets
         c_cfg.sweep_passes = config.sweep_passes
         c_cfg.lat_limit_us = config.lat_limit_us
+        c_cfg.io_mode = 1 if str(config.io_mode).lower() in ("cdb", "passthru") else 0
         c_cfg.no_tune = config.no_tune
         c_cfg.fast_sim = config.fast_sim
         c_cfg.inject_corrupt_test = config.inject_corrupt_test

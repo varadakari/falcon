@@ -127,6 +127,8 @@ device_overrides:
         self.assertGreaterEqual(len(report["synchronized_reset_waves"]), 1)
         self.assertEqual(len(report["synchronized_reset_waves"][0]["devices_signaled"]), 4)
         self.assertGreaterEqual(report["aggregate"]["total_resets_triggered"], 4)
+        for dev_res in report["device_results"]:
+            self.assertGreater(dev_res["cdb_cmds_issued"], 0)
 
 
 if __name__ == "__main__":

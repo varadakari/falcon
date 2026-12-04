@@ -36,6 +36,7 @@ devices:
 # Global Falcon parameters applied to every drive
 parameters:
   duration_sec: 60
+  io_mode: "cdb"             # 'cdb' (Direct 16-byte SCSI CDB -> NVME_IOCTL_IO_CMD passthrough) or 'block' (Linux AIO)
   preset: "diagram"          # 16-segment LBA layout with exact Blue/Red/Green collision streams
   num_threads: 16
   blue_pct: 50

@@ -98,6 +98,101 @@ class TestFalconSuite(unittest.TestCase):
         self.assertTrue(report["passed"])
         self.assertEqual(report["stages_run"], 3)
 
+    def test_05_cdb_passthrough_and_byte_exact_scsi16_translation(self) -> None:
+        """
+        Verifies:
+        1. `nvme_build_scsi_cdb16` constructs the exact 16-byte CDB and 64-byte NVMe SQE
+           observed in `falcon-error-xr7620.txt`:
+           - READ(16):  "88 00 00 00 00 05 a3 8a 0f a7 00 00 00 79 00 00"
+             -> opcode=0x02, cdw10=0xa38a0fa7, cdw11=0x00000005, cdw12=0x00000078
+           - WRITE(16): "8a 00 00 00 00 03 1f 56 12 74 00 00 01 00 00 00"
+             -> opcode=0x01, cdw10=0x1f561274, cdw11=0x00000003, cdw12=0x000000ff
+        2. Falcon executes end-to-end in `--io-mode cdb` (`nvme_scsi_implementer`) with
+           512B sector stamps and CDB command telemetry.
+        """
+        import ctypes
+
+        class _CCdbCmd(ctypes.Structure):
+            _fields_ = [
+                ("cdb", ctypes.c_uint8 * 16),
+                ("cdb_hex", ctypes.c_char * 56),
+                ("nvme_opcode", ctypes.c_uint8),
+                ("nsid", ctypes.c_uint32),
+                ("slba", ctypes.c_uint64),
+                ("nlb", ctypes.c_uint32),
+                ("cdw10", ctypes.c_uint32),
+                ("cdw11", ctypes.c_uint32),
+                ("cdw12", ctypes.c_uint32),
+                ("data_len", ctypes.c_uint32),
+                ("timeout_ms", ctypes.c_uint32),
+                ("status", ctypes.c_int32),
+            ]
+
+        lib = ctypes.CDLL(str(self.runner.shared_lib_path))
+        lib.nvme_build_scsi_cdb16.argtypes = [
+            ctypes.c_uint8,
+            ctypes.c_uint64,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.POINTER(_CCdbCmd),
+        ]
+        lib.nvme_build_scsi_cdb16.restype = None
+
+        # 1. Verify READ(16) from falcon-error-xr7620.txt line 134592
+        rd_cmd = _CCdbCmd()
+        lib.nvme_build_scsi_cdb16(
+            0x88,                  # SCSI_OP_READ_16
+            0x00000005A38A0FA7,    # 512B SLBA
+            0x00000079,            # 121 blocks (0x79)
+            1,                     # nsid = 1
+            0x0000F200,            # 61,952 bytes
+            ctypes.byref(rd_cmd),
+        )
+        self.assertEqual(
+            rd_cmd.cdb_hex.decode("utf-8"),
+            "88 00 00 00 00 05 a3 8a 0f a7 00 00 00 79 00 00",
+        )
+        self.assertEqual(rd_cmd.nvme_opcode, 0x02)
+        self.assertEqual(rd_cmd.cdw10, 0xA38A0FA7)
+        self.assertEqual(rd_cmd.cdw11, 0x00000005)
+        self.assertEqual(rd_cmd.cdw12, 0x00000078)
+
+        # 2. Verify WRITE(16) from falcon-error-xr7620.txt line 137950
+        wr_cmd = _CCdbCmd()
+        lib.nvme_build_scsi_cdb16(
+            0x8A,                  # SCSI_OP_WRITE_16
+            0x000000031F561274,    # 512B SLBA
+            0x00000100,            # 256 blocks (0x100)
+            1,                     # nsid = 1
+            0x00020000,            # 131,072 bytes
+            ctypes.byref(wr_cmd),
+        )
+        self.assertEqual(
+            wr_cmd.cdb_hex.decode("utf-8"),
+            "8a 00 00 00 00 03 1f 56 12 74 00 00 01 00 00 00",
+        )
+        self.assertEqual(wr_cmd.nvme_opcode, 0x01)
+        self.assertEqual(wr_cmd.cdw10, 0x1F561274)
+        self.assertEqual(wr_cmd.cdw11, 0x00000003)
+        self.assertEqual(wr_cmd.cdw12, 0x000000FF)
+
+        # 3. Run Falcon in CDB mode (`io_mode="cdb"`) and verify CDB telemetry
+        cfg = FalconConfig(
+            device_path=self.sim_file,
+            sim_size_mb=16,
+            duration_sec=1,
+            preset="diagram",
+            io_mode="cdb",
+            bus_resets=1,
+            quiet=True,
+        )
+        res = self.runner.run(cfg, use_ctypes=False)
+        self.assertTrue(res.passed)
+        self.assertGreater(res.metrics["cdb_cmds_issued"], 0)
+        self.assertEqual(res.integrity["miscompare_errors"], 0)
+
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

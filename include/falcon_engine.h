@@ -83,6 +83,7 @@ typedef struct {
     bool               verify;
     int                bus_resets;
     nvme_reset_type_t  reset_type;
+    nvme_io_mode_t     io_mode;          /* IO_MODE_BLOCK or IO_MODE_CDB */
     bool               inject_corrupt_test; /* Internal test hook to validate miscompare detector */
     char               json_out[512];
     bool               quiet;
@@ -116,6 +117,7 @@ typedef struct {
     uint64_t           green_ios;
     uint64_t           sync_ios;
     uint64_t           async_ios;
+    uint64_t           cdb_cmds_issued;
     uint64_t           pause_events;
     uint64_t           skip_events;
 

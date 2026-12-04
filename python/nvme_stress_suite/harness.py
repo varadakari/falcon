@@ -68,11 +68,14 @@ def get_mounted_devices() -> List[str]:
 
 
 def get_nvme_model(dev_path: str) -> str:
-    """Reads the NVMe model string from sysfs if available."""
+    """Reads the NVMe model string from sysfs if available (supports /dev/nvmeXnY and /dev/ngXnY)."""
     base = os.path.basename(dev_path)
-    # Match nvmeXnY -> nvmeX
+    ctrl = ""
     if base.startswith("nvme") and "n" in base:
         ctrl = base.split("n")[0]
+    elif base.startswith("ng") and "n" in base:
+        ctrl = "nvme" + base[2:].split("n")[0]
+    if ctrl:
         model_file = Path(f"/sys/class/nvme/{ctrl}/model")
         if model_file.exists():
             try:
@@ -111,8 +114,9 @@ def check_device_safety(
 
     if os.path.exists(dev_path):
         st = os.stat(dev_path)
-        if not stat.S_ISBLK(st.st_mode) and not allow_sim_files:
-            return False, f"Device {dev_path} is not a block device and allow_sim_files=False"
+        is_dev = stat.S_ISBLK(st.st_mode) or stat.S_ISCHR(st.st_mode)
+        if not is_dev and not allow_sim_files:
+            return False, f"Device {dev_path} is not a block/char device and allow_sim_files=False"
 
     return True, model or "simulation/file"
 
@@ -132,6 +136,7 @@ class MultiDriveHarness:
         cli_parallel: Optional[bool] = None,
         cli_nvme_resets: Optional[int] = None,
         cli_reset_interval_sec: Optional[int] = None,
+        cli_io_mode: Optional[str] = None,
     ) -> None:
         self.spec = spec
         self.name = str(spec.get("name", "multi_drive_stress_run"))
@@ -152,6 +157,8 @@ class MultiDriveHarness:
             self.params["nvme_resets"] = int(cli_nvme_resets)
         if cli_reset_interval_sec is not None:
             self.params["reset_interval_sec"] = int(cli_reset_interval_sec)
+        if cli_io_mode is not None:
+            self.params["io_mode"] = str(cli_io_mode)
 
         # Synchronized cross-drive reset coordination (default True when running in parallel)
         self.sync_resets: bool = bool(
@@ -391,6 +398,7 @@ class MultiDriveHarness:
                 "verified_blocks": res.integrity.get("blocks_verified", 0),
                 "miscompares": res.integrity.get("miscompare_errors", 0),
                 "io_errors": res.integrity.get("io_errors", 0),
+                "cdb_cmds_issued": res.metrics.get("cdb_cmds_issued", 0),
                 "resets_triggered": res.integrity.get("resets_triggered", 0),
                 "last_reset_recovery_ms": res.integrity.get("last_reset_recovery_ms", 0.0),
                 "details": asdict(res),

@@ -47,6 +47,7 @@ class FalconConfig:
     verify: bool = True
     bus_resets: int = 0
     reset_type: str = "nvme"  # 'nvme' or 'pcie'
+    io_mode: str = "block"    # 'block' or 'cdb' (nvme_scsi_implementer passthrough)
     sim_size_mb: int = 64
     inject_corrupt_test: bool = False
     quiet: bool = False
@@ -72,6 +73,7 @@ class FalconConfig:
             "--pattern", str(self.pattern),
             "--bus-resets", str(self.bus_resets),
             "--reset-type", str(self.reset_type),
+            "--io-mode", str(self.io_mode),
             "--sim-size", str(self.sim_size_mb),
             "--json-out", str(json_out_path),
         ]
@@ -170,6 +172,7 @@ class _CFalconConfig(ctypes.Structure):
         ("verify", ctypes.c_bool),
         ("bus_resets", ctypes.c_int),
         ("reset_type", ctypes.c_int),
+        ("io_mode", ctypes.c_int),
         ("inject_corrupt_test", ctypes.c_bool),
         ("json_out", ctypes.c_char * 512),
         ("quiet", ctypes.c_bool),
@@ -250,6 +253,7 @@ class FalconRunner:
         c_cfg.verify = config.verify
         c_cfg.bus_resets = config.bus_resets
         c_cfg.reset_type = 2 if config.reset_type == "pcie" else 1
+        c_cfg.io_mode = 1 if str(config.io_mode).lower() in ("cdb", "passthru") else 0
         c_cfg.inject_corrupt_test = config.inject_corrupt_test
         c_cfg.json_out = json_path.encode("utf-8")
         c_cfg.quiet = True
