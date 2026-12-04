@@ -1,0 +1,74 @@
+# Customer Failure Reproduction Spec (Dell Merlin / Chameleon Falcon on PowerEdge XR7620)
+# Derived directly from: falcon-error-xr7620.txt
+#
+# Reproduces the exact workload and simultaneous periodic NVMe controller reset storm:
+# - 20 worker threads per drive (19 random/sequential write-read threads + 1 Overlay Read thread)
+#   = 360 concurrent threads across all 18 Tsecond drives
+# - Delay between commands: 0 us .. 5 us
+# - LBA skip blocks: 0 .. 100 blocks
+# - Queue depth: 5 .. 94 (0x5 .. 0x5e)
+# - Transfer sizes: 32 KiB .. 128 KiB (0x40 .. 0x100 512B sectors)
+# - Pattern: RANDOMBYTE_PATTERN with 64-byte LBA/SN/timestamp stamps
+# - Synchronized Periodic Reset: fires SIGUSR1 -> nvme_reset across ALL drives at the exact
+#   same millisecond every `reset_interval_sec` (600s in Merlin log; override with --reset-interval 30 for rapid repro)
+# - Fails if any drive hits I/O error or "Queue not ready after 20 seconds" post-reset
+
+name: "merlin_falcon_xr7620_customer_repro"
+tool: "falcon"
+parallel: true
+sync_resets: true            # Fires nvme_reset simultaneously across all 18 drives (< 1ms skew)
+verbose_reset_logs: true
+max_workers: 20
+
+safety:
+  exclude_devices:
+    - "/dev/nvme2n1"         # Dell BOSS-N1 480 GB OS Boot Drive
+  protected_models:
+    - "BOSS"
+    - "DELL BOSS"
+
+devices:
+  - "/dev/nvme0n1"           # Tsecond BLK-E-32T-OPAL-G1-U2 (512B)
+  - "/dev/nvme1n1"           # Tsecond BLK-E-16T-OPAL-G1-M2 (512B)
+  - "/dev/nvme3n1"           # Tsecond BLK-E-16T-OPAL-G1-M2 (512B)
+  - "/dev/nvme4n1"           # Tsecond BLK-E-8T-OPAL-G1-M2  (512B)
+  - "/dev/nvme5n1"           # Tsecond BLK-E-16T-OPAL-G1-M2 (512B)
+  - "/dev/nvme6n1"           # Tsecond BLK-E-8T-OPAL-G1-M2  (512B)
+  - "/dev/nvme7n1"           # Tsecond BLK-E-16T-OPAL-G1-M2 (512B)
+  - "/dev/nvme8n1"           # Tsecond BLK-E-8T-OPAL-G1-M2  (512B)
+  - "/dev/nvme9n1"           # Tsecond BLK-E-16T-OPAL-G1-M2 (512B)
+  - "/dev/nvme10n1"          # Tsecond BLK-E-16T-OPAL-G1-M2 (512B)
+  - "/dev/nvme11n1"          # Tsecond BLK-E-8T-OPAL-G1-M2  (512B)
+  - "/dev/nvme12n1"          # Tsecond BLK-E-16T-OPAL-G1-M2 (512B)
+  - "/dev/nvme13n1"          # Tsecond BLK-E-8T-OPAL-G1-M2  (512B)
+  - "/dev/nvme14n1"          # Tsecond BLK-E-16T-OPAL-G1-M2 (512B)
+  - "/dev/nvme15n1"          # Tsecond BLK-E-8T-OPAL-G1-M2  (512B)
+  - "/dev/nvme16n1"          # Tsecond BLK-E-32T-OPAL-G1-U2 (4KiB)
+  - "/dev/nvme17n1"          # Tsecond BLK-E-8T-OPAL-G1-M2  (512B)
+  - "/dev/nvme18n1"          # Tsecond BLK-E-8T-OPAL-G1-M2  (512B)
+
+parameters:
+  duration_sec: 1200         # 20 minutes (2 synchronized reset waves at 600s interval, or override with -t / --reset-interval)
+  preset: "custom"
+  num_segments: 16
+  num_threads: 20            # 19 Read/Write worker threads + 1 dedicated Overlay Read thread per drive
+  blue_pct: 50               # Sequential write/read (walk_up / walk_down)
+  red_pct: 45                # Random write/read
+  green_pct: 5               # 1 thread (5% of 20) dedicated to Overlay Read (random_read)
+  async_pct: 80
+  qd_min: 5                  # Exact match to customer log: iodepth 0x5 .. 0x5e
+  qd_max: 94
+  xfer_fixed: 65536          # 0x80 blocks (64 KiB)
+  min_xfer_kb: 32            # 0x40 blocks (32 KiB)
+  max_xfer_kb: 128           # 0x100 blocks (128 KiB)
+  dashed_pct: 100            # Enable inter-command delay + LBA skip on all streams
+  pause_min_us: 0            # Exact match to customer log: Delay Min: 0 us, Delay Max: 5 us
+  pause_max_us: 5
+  skip_min_lba: 0            # Exact match to customer log: Skip Blocks Min: 0, Skip Blocks Max: 100
+  skip_max_lba: 100
+  rw_mix_write_pct: 50       # Write-then-Read verification
+  pattern: "random"          # RANDOMBYTE_PATTERN with sector stamps
+  verify_reads: true
+  reset_interval_sec: 600    # Synchronized periodic reset every 600s across all drives simultaneously
+  reset_type: "nvme"
+  sim_size_mb: 1024

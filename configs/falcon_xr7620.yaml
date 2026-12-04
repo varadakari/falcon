@@ -1,0 +1,62 @@
+name: "poweredge_xr7620_tsecond_falcon_stress"
+tool: "falcon"
+parallel: true
+sync_resets: true          # Ensure all NVMe resets happen at the exact same instant across all drives
+max_workers: 20
+
+# Safety filters automatically prevent accidental wiping of the OS/boot drive
+safety:
+  exclude_devices:
+    - "/dev/nvme2n1"   # Dell BOSS-N1 480 GB OS Boot Drive
+  protected_models:
+    - "BOSS"
+    - "DELL BOSS"
+
+# Target NVMe namespaces (18x Tsecond 8TB / 16TB / 32TB U.2 & M.2 drives)
+devices:
+  - "/dev/nvme0n1"     # Tsecond BLK-E-32T-OPAL-G1-U2 (512B)
+  - "/dev/nvme1n1"     # Tsecond BLK-E-16T-OPAL-G1-M2 (512B)
+  - "/dev/nvme3n1"     # Tsecond BLK-E-16T-OPAL-G1-M2 (512B)
+  - "/dev/nvme4n1"     # Tsecond BLK-E-8T-OPAL-G1-M2  (512B)
+  - "/dev/nvme5n1"     # Tsecond BLK-E-16T-OPAL-G1-M2 (512B)
+  - "/dev/nvme6n1"     # Tsecond BLK-E-8T-OPAL-G1-M2  (512B)
+  - "/dev/nvme7n1"     # Tsecond BLK-E-16T-OPAL-G1-M2 (512B)
+  - "/dev/nvme8n1"     # Tsecond BLK-E-8T-OPAL-G1-M2  (512B)
+  - "/dev/nvme9n1"     # Tsecond BLK-E-16T-OPAL-G1-M2 (512B)
+  - "/dev/nvme10n1"    # Tsecond BLK-E-16T-OPAL-G1-M2 (512B)
+  - "/dev/nvme11n1"    # Tsecond BLK-E-8T-OPAL-G1-M2  (512B)
+  - "/dev/nvme12n1"    # Tsecond BLK-E-16T-OPAL-G1-M2 (512B)
+  - "/dev/nvme13n1"    # Tsecond BLK-E-8T-OPAL-G1-M2  (512B)
+  - "/dev/nvme14n1"    # Tsecond BLK-E-16T-OPAL-G1-M2 (512B)
+  - "/dev/nvme15n1"    # Tsecond BLK-E-8T-OPAL-G1-M2  (512B)
+  - "/dev/nvme16n1"    # Tsecond BLK-E-32T-OPAL-G1-U2 (4KiB)
+  - "/dev/nvme17n1"    # Tsecond BLK-E-8T-OPAL-G1-M2  (512B)
+  - "/dev/nvme18n1"    # Tsecond BLK-E-8T-OPAL-G1-M2  (512B)
+
+# Global Falcon parameters applied to every drive
+parameters:
+  duration_sec: 60
+  preset: "diagram"          # 16-segment LBA layout with exact Blue/Red/Green collision streams
+  num_threads: 16
+  blue_pct: 50
+  red_pct: 30
+  green_pct: 20
+  sync_pct: 50
+  qd_min: 1
+  qd_max: 64
+  min_xfer_kb: 4
+  max_xfer_kb: 256
+  enable_pauses: true
+  enable_skips: true
+  verify_reads: true
+  pattern: "mixed"
+  nvme_resets: 3             # Trigger 3 synchronized NVMe controller resets across all drives simultaneously
+  reset_type: "nvme"         # 'nvme' (/sys/class/nvme/nvmeX/reset_controller) or 'pcie'
+  sim_size_mb: 1024          # Active LBA test window per drive (1 GiB = 16x 64 MiB segments)
+
+# Optional per-drive parameter overrides (e.g., higher QD on 32TB U.2 drives)
+device_overrides:
+  "/dev/nvme0n1":
+    qd_max: 128
+  "/dev/nvme16n1":
+    qd_max: 128

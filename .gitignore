@@ -1,0 +1,29 @@
+# Compiled C binaries and shared libraries
+bin/
+lib/
+*.o
+*.so
+*.a
+
+# Python caches and packaging
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+
+# Test and simulation artifacts
+*.img
+*.bin
+*.tmp
+*_report.json
+xr7620_*.json
+
+# Editor / OS files
+.DS_Store
+*.swp
+*~
+.vscode/
+.idea/

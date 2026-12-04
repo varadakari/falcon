@@ -1,0 +1,165 @@
+#ifndef NVMESTRESS_CORE_H
+#define NVMESTRESS_CORE_H
+
+#define _GNU_SOURCE
+#include <stdint.h>
+#include <stddef.h>
+#include <stdbool.h>
+#include <pthread.h>
+#include <linux/aio_abi.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define NVME_DEFAULT_BLOCK_SIZE 4096ULL
+#define FALCON_STAMP_MAGIC      0x46414C434F4E3031ULL /* "FALCON01" */
+#define STORM_STAMP_MAGIC       0x4E5653544F524D32ULL /* "NVSTORM2" */
+
+/* Write data patterns */
+typedef enum {
+    PATTERN_RANDOM      = 0, /* High-entropy xorshift64* */
+    PATTERN_CHECKER     = 1, /* 0x5555555555555555 / 0xAAAAAAAAAAAAAAAA */
+    PATTERN_WORST_NAND  = 2, /* Alternating all-1s / all-0s per generation */
+    PATTERN_COMPRESS    = 3  /* Repeating 8-byte word */
+} nvme_pattern_t;
+
+/* Reset mechanism */
+typedef enum {
+    RESET_NONE = 0,
+    RESET_NVME = 1,
+    RESET_PCIE = 2
+} nvme_reset_type_t;
+
+/* 64-byte deterministic sector/block stamp header */
+typedef struct __attribute__((packed)) {
+    uint64_t magic;        /* FALCON_STAMP_MAGIC or STORM_STAMP_MAGIC */
+    uint64_t lba;          /* 4KiB block LBA index */
+    uint64_t seq;          /* Monotonic generation / sequence number */
+    uint32_t io_size;      /* Transfer size in bytes of the parent I/O */
+    uint16_t drive_id;     /* Target drive ID */
+    uint16_t thread_id;    /* Worker thread ID */
+    uint32_t pattern;      /* Pattern type used */
+    uint32_t flags;        /* Reserved / archetype flags */
+    uint64_t timestamp_ns; /* Monotonic write timestamp */
+    uint64_t payload_crc;  /* 64-bit FNV1a/XOR integrity hash of the 4K block */
+    uint64_t header_crc;   /* 64-bit hash over the first 56 bytes of this header */
+} nvme_block_stamp_t;
+
+_Static_assert(sizeof(nvme_block_stamp_t) == 64, "nvme_block_stamp_t must be 64 bytes");
+
+/* Per-4K LBA tracking entry for concurrent/partitioned verification */
+typedef struct {
+    _Atomic uint64_t seq;            /* Latest committed generation (0 = unwritten) */
+    _Atomic uint64_t write_epoch;    /* Increments on every write start AND write end */
+    _Atomic uint32_t active_writers; /* Number of threads currently writing this LBA */
+    _Atomic uint16_t writer_tid;     /* Last writer thread ID */
+    _Atomic uint16_t pattern;        /* Last pattern written */
+    _Atomic uint8_t  overlap_gen;    /* Set to 1 if overlapping async writes occurred on this LBA */
+} nvme_lba_state_t;
+
+/* Device handle abstraction */
+typedef struct {
+    char     path[512];
+    int      fd;
+    uint16_t drive_id;
+    bool     is_block_dev;
+    bool     is_nvme_dev;
+    bool     use_o_direct;
+    uint64_t size_bytes;
+    uint64_t block_size;       /* Logical block size (norm. 4096 for stress) */
+    uint64_t num_blocks;       /* size_bytes / 4096 */
+    int      numa_node;
+    char     nvme_ctrl_path[256]; /* e.g., /sys/class/nvme/nvme0 */
+    char     pci_bdf[64];         /* e.g., 0000:01:00.0 */
+
+    /* Reset simulation & tracking */
+    _Atomic bool     reset_in_progress;
+    _Atomic uint64_t reset_window_until_ns;
+    _Atomic uint64_t reset_count;
+    _Atomic uint64_t reset_timeout_errors;
+    _Atomic uint64_t last_reset_recovery_us;
+    pthread_mutex_t  reset_lock;
+} nvme_device_t;
+
+/* Latency histogram (HDR-lite bucketed from 1us to >10s) */
+#define LAT_BUCKETS 4096 /* 0..4095 in 10us steps up to ~40ms, plus overflow buckets */
+typedef struct {
+    _Atomic uint64_t count;
+    _Atomic uint64_t sum_us;
+    _Atomic uint64_t min_us;
+    _Atomic uint64_t max_us;
+    _Atomic uint64_t buckets[LAT_BUCKETS];
+    _Atomic uint64_t high_buckets[1024]; /* 1ms per bucket up to 1024ms */
+    _Atomic uint64_t ultra_max_count;    /* > 1s */
+} nvme_lat_hist_t;
+
+typedef struct {
+    double min_us;
+    double avg_us;
+    double max_us;
+    double p50_us;
+    double p99_us;
+    double p999_us;
+    uint64_t count;
+} nvme_lat_summary_t;
+
+/* Linux Kernel AIO wrapper functions */
+int nvme_aio_setup(unsigned nr_events, aio_context_t *ctx_out);
+int nvme_aio_destroy(aio_context_t ctx);
+int nvme_aio_submit(aio_context_t ctx, long nr, struct iocb **iocbpp);
+int nvme_aio_getevents(aio_context_t ctx, long min_nr, long nr,
+                       struct io_event *events, struct timespec *timeout);
+
+/* Time & PRNG utilities */
+uint64_t nvme_now_ns(void);
+uint64_t nvme_now_us(void);
+void     nvme_sleep_us(uint64_t us);
+uint64_t nvme_xorshift64(uint64_t *state);
+uint64_t nvme_rand_range(uint64_t *state, uint64_t min_val, uint64_t max_val);
+
+/* Device lifecycle & tuning */
+int  nvme_device_open(nvme_device_t *dev, const char *path, uint16_t drive_id,
+                      uint64_t sim_size_mb, bool allow_o_direct);
+void nvme_device_close(nvme_device_t *dev);
+int  nvme_device_trim(nvme_device_t *dev, uint64_t offset_bytes, uint64_t len_bytes);
+int  nvme_device_trigger_reset(nvme_device_t *dev, nvme_reset_type_t reset_type);
+void nvme_register_signal_handlers(void);
+bool nvme_consume_external_reset_request(void);
+int  nvme_pin_thread_to_numa(int numa_node, int thread_idx);
+int  nvme_tune_system(nvme_device_t *dev, bool enable);
+
+/* Buffer & Stamp / Verification engine */
+void *nvme_alloc_aligned(size_t size_bytes);
+void  nvme_free_aligned(void *ptr);
+
+void nvme_stamp_buffer(void *buf, size_t io_size, uint64_t start_lba,
+                       uint64_t magic, uint64_t seq, uint16_t drive_id,
+                       uint16_t thread_id, nvme_pattern_t pattern, uint32_t flags);
+
+typedef enum {
+    VERIFY_OK         = 0,
+    VERIFY_UNWRITTEN  = 1,
+    VERIFY_TORN_SKIP  = 2,
+    VERIFY_CORRUPT    = 3,
+    VERIFY_STALE      = 4,
+    VERIFY_MISDIRECT  = 5
+} nvme_verify_result_t;
+
+nvme_verify_result_t nvme_verify_block_4k(const void *block_buf, uint64_t expected_lba,
+                                          uint64_t expected_magic,
+                                          const nvme_lba_state_t *lba_table,
+                                          uint64_t total_lbas,
+                                          uint64_t pre_read_epoch,
+                                          char *err_detail, size_t err_detail_len);
+
+/* Histogram API */
+void nvme_hist_init(nvme_lat_hist_t *h);
+void nvme_hist_record(nvme_lat_hist_t *h, uint64_t lat_us);
+void nvme_hist_summarize(const nvme_lat_hist_t *h, nvme_lat_summary_t *out);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* NVMESTRESS_CORE_H */

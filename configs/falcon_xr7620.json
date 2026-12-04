@@ -1,0 +1,64 @@
+{
+  "name": "poweredge_xr7620_tsecond_falcon_stress",
+  "tool": "falcon",
+  "parallel": true,
+  "sync_resets": true,
+  "max_workers": 20,
+  "safety": {
+    "exclude_devices": [
+      "/dev/nvme2n1"
+    ],
+    "protected_models": [
+      "BOSS",
+      "DELL BOSS"
+    ]
+  },
+  "devices": [
+    "/dev/nvme0n1",
+    "/dev/nvme1n1",
+    "/dev/nvme3n1",
+    "/dev/nvme4n1",
+    "/dev/nvme5n1",
+    "/dev/nvme6n1",
+    "/dev/nvme7n1",
+    "/dev/nvme8n1",
+    "/dev/nvme9n1",
+    "/dev/nvme10n1",
+    "/dev/nvme11n1",
+    "/dev/nvme12n1",
+    "/dev/nvme13n1",
+    "/dev/nvme14n1",
+    "/dev/nvme15n1",
+    "/dev/nvme16n1",
+    "/dev/nvme17n1",
+    "/dev/nvme18n1"
+  ],
+  "parameters": {
+    "duration_sec": 60,
+    "preset": "diagram",
+    "num_threads": 16,
+    "blue_pct": 50,
+    "red_pct": 30,
+    "green_pct": 20,
+    "sync_pct": 50,
+    "qd_min": 1,
+    "qd_max": 64,
+    "min_xfer_kb": 4,
+    "max_xfer_kb": 256,
+    "enable_pauses": true,
+    "enable_skips": true,
+    "verify_reads": true,
+    "pattern": "mixed",
+    "nvme_resets": 3,
+    "reset_type": "nvme",
+    "sim_size_mb": 1024
+  },
+  "device_overrides": {
+    "/dev/nvme0n1": {
+      "qd_max": 128
+    },
+    "/dev/nvme16n1": {
+      "qd_max": 128
+    }
+  }
+}
