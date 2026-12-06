@@ -144,7 +144,9 @@ int main(int argc, char **argv) {
             case OPT_NO_VERIFY:  cfg.verify = false; break;
             case OPT_BUS_RESETS: cfg.bus_resets = atoi(optarg); break;
             case OPT_RESET_TYPE:
-                cfg.reset_type = (strcmp(optarg, "pcie") == 0) ? RESET_PCIE : RESET_NVME;
+                if (strcmp(optarg, "pcie") == 0) cfg.reset_type = RESET_PCIE;
+                else if (strcmp(optarg, "cdb") == 0) cfg.reset_type = RESET_CDB;
+                else cfg.reset_type = RESET_NVME;
                 break;
             case OPT_IO_MODE:
                 cfg.io_mode = (strcmp(optarg, "cdb") == 0 || strcmp(optarg, "passthru") == 0)

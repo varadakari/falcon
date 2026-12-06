@@ -71,5 +71,5 @@ parameters:
   pattern: "random"          # RANDOMBYTE_PATTERN with sector stamps
   verify_reads: true
   reset_interval_sec: 600    # Synchronized periodic reset every 600s across all drives simultaneously
-  reset_type: "nvme"
+  reset_type: "cdb"          # Direct CDB / _do_sync_command passthrough reset (does NOT call kernel reset_controller)
   sim_size_mb: 1024

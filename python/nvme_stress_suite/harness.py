@@ -68,15 +68,19 @@ def get_mounted_devices() -> List[str]:
 
 
 def get_nvme_model(dev_path: str) -> str:
-    """Reads the NVMe model string from sysfs if available (supports /dev/nvmeXnY and /dev/ngXnY)."""
+    """Reads the NVMe model string from sysfs if available (resolving multipath block device symlinks first)."""
     base = os.path.basename(dev_path)
+    candidates = [
+        Path(f"/sys/class/block/{base}/device/model"),
+    ]
     ctrl = ""
     if base.startswith("nvme") and "n" in base:
         ctrl = base.split("n")[0]
     elif base.startswith("ng") and "n" in base:
         ctrl = "nvme" + base[2:].split("n")[0]
     if ctrl:
-        model_file = Path(f"/sys/class/nvme/{ctrl}/model")
+        candidates.append(Path(f"/sys/class/nvme/{ctrl}/model"))
+    for model_file in candidates:
         if model_file.exists():
             try:
                 return model_file.read_text(encoding="utf-8").strip()

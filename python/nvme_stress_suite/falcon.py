@@ -252,7 +252,12 @@ class FalconRunner:
         c_cfg.pattern = config.pattern
         c_cfg.verify = config.verify
         c_cfg.bus_resets = config.bus_resets
-        c_cfg.reset_type = 2 if config.reset_type == "pcie" else 1
+        if config.reset_type == "pcie":
+            c_cfg.reset_type = 2
+        elif config.reset_type == "cdb":
+            c_cfg.reset_type = 3
+        else:
+            c_cfg.reset_type = 1
         c_cfg.io_mode = 1 if str(config.io_mode).lower() in ("cdb", "passthru") else 0
         c_cfg.inject_corrupt_test = config.inject_corrupt_test
         c_cfg.json_out = json_path.encode("utf-8")

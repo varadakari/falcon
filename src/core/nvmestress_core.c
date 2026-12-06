@@ -142,7 +142,9 @@ static void detect_nvme_sysfs(nvme_device_t *dev) {
     const char *base = strrchr(dev->path, '/');
     base = base ? base + 1 : dev->path;
 
-    /* Match nvmeXnY or ngXnY -> nvmeX */
+    /* Match nvmeXnY or ngXnY -> resolve REAL parent controller via /sys/class/block/<base>/device
+     * because with Linux NVMe multipathing (CONFIG_NVME_MULTIPATH=y), namespace /dev/nvmeXn1
+     * may belong to controller /dev/nvmeY where X != Y! */
     int ctrl_id = -1;
     int ns_id = 1;
     if ((sscanf(base, "nvme%dn%d", &ctrl_id, &ns_id) >= 1 ||
@@ -151,10 +153,58 @@ static void detect_nvme_sysfs(nvme_device_t *dev) {
         if (ns_id >= 1 && dev->nsid == 0) {
             dev->nsid = (uint32_t)ns_id;
         }
+
+        int resolved_ctrl_id = -1;
+        char blk_dev_link[600], blk_resolved[512];
+        snprintf(blk_dev_link, sizeof(blk_dev_link), "/sys/class/block/%.255s/device", base);
+        ssize_t blen = readlink(blk_dev_link, blk_resolved, sizeof(blk_resolved) - 1);
+        if (blen > 0) {
+            blk_resolved[blen] = '\0';
+            const char *last_comp = strrchr(blk_resolved, '/');
+            last_comp = last_comp ? last_comp + 1 : blk_resolved;
+            int tmp_c = -1, tmp_s = -1;
+            if (sscanf(last_comp, "nvme%d", &tmp_c) == 1 && strchr(last_comp, 'c') == NULL &&
+                strncmp(last_comp, "nvme-subsys", 11) != 0) {
+                resolved_ctrl_id = tmp_c;
+            } else if (sscanf(last_comp, "nvme-subsys%d", &tmp_s) == 1) {
+                /* Multipath subsystem: scan /sys/class/block/<base>/device/nvme* for the controller */
+                for (int c = 0; c < 64; c++) {
+                    char cand[600];
+                    snprintf(cand, sizeof(cand), "/sys/class/block/%.255s/device/nvme%d", base, c);
+                    if (access(cand, F_OK) == 0) {
+                        resolved_ctrl_id = c;
+                        break;
+                    }
+                }
+            }
+        }
+        if (resolved_ctrl_id >= 0) {
+            ctrl_id = resolved_ctrl_id;
+        }
+
         snprintf(dev->nvme_ctrl_path, sizeof(dev->nvme_ctrl_path),
                  "/sys/class/nvme/nvme%d", ctrl_id);
         snprintf(dev->nvme_ctrl_dev, sizeof(dev->nvme_ctrl_dev),
                  "/dev/nvme%d", ctrl_id);
+
+        /* Safety guard: never open controller char device if model is Dell BOSS / OS drive */
+        char model_file[300], model_buf[128];
+        snprintf(model_file, sizeof(model_file), "%s/model", dev->nvme_ctrl_path);
+        FILE *mf = fopen(model_file, "r");
+        if (mf) {
+            if (fgets(model_buf, sizeof(model_buf), mf)) {
+                if (strstr(model_buf, "BOSS") != NULL || strstr(model_buf, "Dell BOSS") != NULL) {
+                    fprintf(stderr,
+                            "[WARN] Controller %s for %s has protected model '%s'; disabling controller reset fd\n",
+                            dev->nvme_ctrl_dev, dev->path, model_buf);
+                    dev->nvme_ctrl_dev[0] = '\0';
+                    dev->nvme_ctrl_path[0] = '\0';
+                    fclose(mf);
+                    return;
+                }
+            }
+            fclose(mf);
+        }
 
         char numa_file[300];
         snprintf(numa_file, sizeof(numa_file), "%s/numa_node", dev->nvme_ctrl_path);
@@ -417,7 +467,7 @@ void nvme_build_scsi_reset_cdb(uint8_t scsi_opcode, uint32_t nsid, nvme_cdb_cmd_
     if (scsi_opcode == 0x1B) {
         /* SCSI START STOP UNIT (6-byte CDB): 1b 00 00 00 01 00
          * Translated by nvme_scsi_implementer / nvme_device_control.cpp (_do_sync_command)
-         * to NVMe Controller Reset + Admin Identify Controller (opcode 0x06, CNS=0x01) */
+         * to NVMe Admin Identify Controller (opcode 0x06, CNS=0x01) */
         cmd_out->cdb[0]      = 0x1B;
         cmd_out->cdb[4]      = 0x01; /* Start=1, Power Condition=0 */
         cmd_out->cdb_len     = 6;
@@ -427,6 +477,17 @@ void nvme_build_scsi_reset_cdb(uint8_t scsi_opcode, uint32_t nsid, nvme_cdb_cmd_
         cmd_out->cdw10       = 0x00000001; /* CNS = 0x01 (Identify Controller) */
         cmd_out->data_len    = 4096;
         cmd_out->timeout_ms  = 30000; /* 30s timeout matching _do_sync_command line 864 */
+    } else if (scsi_opcode == 0xEC) {
+        /* SCSI/Translator Power State / Controller Cycle CDB (0xEC -> NVMe Admin Set Features FID=0x02 Power Management) */
+        cmd_out->cdb[0]      = 0xEC;
+        cmd_out->cdb_len     = 6;
+        cmd_out->nvme_opcode = 0x09; /* NVMe Admin Set Features */
+        cmd_out->is_admin    = true;
+        cmd_out->nsid        = 0;
+        cmd_out->cdw10       = 0x00000002; /* FID = 0x02 (Power Management) */
+        cmd_out->cdw11       = 0x00000000; /* PS = 0 (Active Power State 0) */
+        cmd_out->data_len    = 0;
+        cmd_out->timeout_ms  = 30000;
     } else if (scsi_opcode == 0x12) {
         /* SCSI INQUIRY (6-byte CDB): 12 00 00 00 24 00
          * Translated to NVMe Admin Identify Namespace (opcode 0x06, CNS=0x00) */
@@ -656,133 +717,88 @@ int nvme_cdb_passthru_reset(nvme_device_t *dev, nvme_reset_type_t reset_type,
 
     uint64_t t0_us = nvme_now_us();
 
-    /* Step 1: Construct primary SCSI START STOP UNIT (0x1B) CDB on Slice 0 */
-    nvme_cdb_cmd_t ssu_cdb, inq_cdb, log_cdb, sync_cdb, tur_cdb;
-    nvme_build_scsi_reset_cdb(0x1B, dev->nsid, &ssu_cdb);
-    nvme_build_scsi_reset_cdb(0x12, dev->nsid, &inq_cdb);
-    nvme_build_scsi_reset_cdb(0x4D, dev->nsid, &log_cdb);
-    nvme_build_scsi_reset_cdb(0x91, dev->nsid, &sync_cdb);
-    nvme_build_scsi_reset_cdb(0x00, dev->nsid, &tur_cdb);
+    /* Step 1: Construct SCSI CDB sequence for Slice 0 nvme_reset (_do_sync_command) */
+    nvme_cdb_cmd_t ssu_cdb, pm_cdb, inq_cdb, log_cdb, sync_cdb, tur_cdb;
+    nvme_build_scsi_reset_cdb(0x1B, dev->nsid, &ssu_cdb);  /* START STOP UNIT -> Admin Identify Controller (0x06) */
+    nvme_build_scsi_reset_cdb(0xEC, dev->nsid, &pm_cdb);   /* Power State Cycle -> Admin Set Features PM (0x09, FID=0x02) */
+    nvme_build_scsi_reset_cdb(0x12, dev->nsid, &inq_cdb);  /* INQUIRY -> Admin Identify Namespace (0x06) */
+    nvme_build_scsi_reset_cdb(0x4D, dev->nsid, &log_cdb);  /* LOG SENSE -> Admin Get Log Page (0x02, SMART/Health) */
+    nvme_build_scsi_reset_cdb(0x91, dev->nsid, &sync_cdb); /* SYNCHRONIZE CACHE(16) -> Admin Get Features Queues (0x0A, FID=0x07) */
+    nvme_build_scsi_reset_cdb(0x00, dev->nsid, &tur_cdb);  /* TEST UNIT READY -> NVM I/O Flush (0x00) */
     snprintf(timing.reset_cdb_hex, sizeof(timing.reset_cdb_hex), "%s", ssu_cdb.cdb_hex);
 
-    /* Mark I/O queues not ready while translator executes controller reset + sync Admin sequence */
-    atomic_store_explicit(&dev->queues_ready, false, memory_order_release);
-
+    /* Do NOT call kernel NVME_IOCTL_RESET or sysfs reset_controller in pure CDB mode!
+     * Kernel NVME_IOCTL_RESET / reset_controller triggers the Linux nvme driver's
+     * "nvme X: resetting controller" workqueue which cleanly drains and recreates queues.
+     * Instead, send the CDB -> NVMe Admin/I/O passthrough commands (_do_sync_command)
+     * directly through NVME_IOCTL_ADMIN_CMD / NVME_IOCTL_IO_CMD while all 20 I/O slices
+     * are concurrently firing READ(16)/WRITE(16) CDBs at high queue depth. */
     void *admin_buf = nvme_alloc_aligned(4096);
     int rc = 0;
 
-    if (dev->is_nvme_dev && dev->nvme_ctrl_path[0] != '\0') {
-        char reset_path[300], state_path[300], state_buf[64];
-        snprintf(reset_path, sizeof(reset_path), "%s/reset_controller", dev->nvme_ctrl_path);
-        snprintf(state_path, sizeof(state_path), "%s/state", dev->nvme_ctrl_path);
-
-        /* Trigger hardware NVMe Controller Reset directly via NVME_IOCTL_RESET (or NVME_IOCTL_SUBSYS_RESET)
-         * WITHOUT quiescing the 20 concurrent CDB I/O worker threads first */
-        int reset_fd = (dev->ctrl_fd >= 0) ? dev->ctrl_fd : dev->fd;
+    if (dev->is_nvme_dev || dev->is_block_dev || dev->is_char_dev) {
         if (reset_type == RESET_PCIE && dev->pci_bdf[0] != '\0') {
             char remove_path[300];
             snprintf(remove_path, sizeof(remove_path), "/sys/bus/pci/devices/%s/remove", dev->pci_bdf);
             rc = write_sysfs_str(remove_path, "1\n");
             nvme_sleep_us(50000);
             rc = write_sysfs_str("/sys/bus/pci/rescan", "1\n");
-        } else {
-            if (reset_fd < 0 || ioctl(reset_fd, NVME_IOCTL_RESET) < 0) {
-                rc = write_sysfs_str(reset_path, "1\n");
-            }
         }
+
+        /* Phase A: Pre-reset synchronous I/O Flush + Power State CDB (_do_sync_command) */
+        int flush_rc = nvme_cdb_do_sync_command(dev, &tur_cdb, NULL, 30000);
+        timing.sync_admin_cmds_sent++;
+        int pm_rc = nvme_cdb_do_sync_command(dev, &pm_cdb, NULL, 30000);
+        timing.sync_admin_cmds_sent++;
+        (void)flush_rc;
+        (void)pm_rc;
 
         uint64_t t_lost_us = nvme_now_us();
-        timing.device_lost_us = (t_lost_us >= t0_us) ? (t_lost_us - t0_us) : 1;
-
-        /* Step 2: Poll for device on bus & controller state transition */
-        uint64_t t_bus_us = t_lost_us;
-        for (int i = 0; i < 200; i++) {
-            if (access(dev->nvme_ctrl_path, F_OK) == 0) {
-                t_bus_us = nvme_now_us();
-                break;
-            }
-            nvme_sleep_us(1000);
-        }
-        timing.device_on_bus_us   = (t_bus_us >= t0_us) ? (t_bus_us - t0_us) : timing.device_lost_us;
+        timing.device_lost_us     = (t_lost_us >= t0_us) ? (t_lost_us - t0_us) : 1;
+        timing.device_on_bus_us   = timing.device_lost_us;
         timing.drive_not_ready_us = timing.device_on_bus_us;
 
-        /* Step 3: Execute synchronous Admin CDB sequence (_do_sync_command, timeout=30000ms)
-         * matching nvme_device_control.cpp:864 (_do_sync_command) to verify CSTS.RDY=1 */
-        bool drive_ready = false;
-        uint64_t deadline_30s = t0_us + 30000000ULL;
-        while (nvme_now_us() < deadline_30s) {
-            if (dev->nvme_ctrl_dev[0] != '\0' && dev->ctrl_fd < 0) {
-                dev->ctrl_fd = open(dev->nvme_ctrl_dev, O_RDWR);
-            }
-            int sync_rc = nvme_cdb_do_sync_command(dev, &ssu_cdb, admin_buf, 30000);
-            timing.sync_admin_cmds_sent++;
-            if (sync_rc == 0) {
-                /* Follow up with INQUIRY -> Identify Namespace and LOG SENSE -> Get Log Page (0x02) */
-                if (nvme_cdb_do_sync_command(dev, &inq_cdb, admin_buf, 30000) == 0) {
-                    timing.sync_admin_cmds_sent++;
-                }
-                if (nvme_cdb_do_sync_command(dev, &log_cdb, admin_buf, 30000) == 0) {
-                    timing.sync_admin_cmds_sent++;
-                }
-                drive_ready = true;
-                break;
-            }
-            nvme_sleep_us(5000);
-        }
+        /* Phase B: Synchronous Admin CDB barrage (_do_sync_command at nvme_device_control.cpp:864, timeout=30000ms):
+         * 1. START STOP UNIT (1b 00 00 00 01 00) -> Admin Identify Controller (opcode 0x06, CNS=1)
+         * 2. INQUIRY         (12 00 00 00 24 00) -> Admin Identify Namespace  (opcode 0x06, CNS=0)
+         * 3. LOG SENSE       (4d 00 4d 00 00 00 00 00 20 00) -> Admin Get Log Page (opcode 0x02, SMART/Error) */
+        int ssu_rc = nvme_cdb_do_sync_command(dev, &ssu_cdb, admin_buf, 30000);
+        timing.sync_admin_cmds_sent++;
+        int inq_rc = nvme_cdb_do_sync_command(dev, &inq_cdb, admin_buf, 30000);
+        timing.sync_admin_cmds_sent++;
+        int log_rc = nvme_cdb_do_sync_command(dev, &log_cdb, admin_buf, 30000);
+        timing.sync_admin_cmds_sent++;
 
         uint64_t t_drv_ready_us = nvme_now_us();
         timing.drive_ready_us = (t_drv_ready_us >= t0_us) ? (t_drv_ready_us - t0_us) : timing.drive_not_ready_us;
 
-        if (!drive_ready) {
+        if (ssu_rc < 0 || inq_rc < 0 || log_rc < 0) {
+            int err_code = (ssu_rc < 0) ? ssu_rc : ((inq_rc < 0) ? inq_rc : log_rc);
             fprintf(stderr,
-                    "[ERROR] %s: _do_sync_command timeout (error_code=4000000000010005) on CDB [%s] after 30s\n",
-                    dev->path, ssu_cdb.cdb_hex);
-            timing.sync_cmd_status = -ETIMEDOUT;
+                    "[ERROR] %s: _do_sync_command failed/timeout (error_code=4000000000010005, err=%d) on CDB [%s]\n",
+                    dev->path, err_code, ssu_cdb.cdb_hex);
+            timing.sync_cmd_status = err_code;
             atomic_fetch_add(&dev->reset_timeout_errors, 1);
             nvme_free_aligned(admin_buf);
             if (timing_out) *timing_out = timing;
             dev->last_reset_timing = timing;
-            return -ETIMEDOUT;
+            return err_code;
         }
 
-        /* Step 4: Verify I/O Queue recreation (Get Features FID=0x07 + TEST UNIT READY -> NVMe Flush)
-         * up to 20s ("Queue not ready after 20 seconds") */
-        bool queues_ok = false;
-        uint64_t deadline_20s = t0_us + 20000000ULL;
-        while (nvme_now_us() < deadline_20s) {
-            bool is_live = true;
-            FILE *sf = fopen(state_path, "r");
-            if (sf) {
-                if (fgets(state_buf, sizeof(state_buf), sf)) {
-                    is_live = (strncmp(state_buf, "live", 4) == 0);
-                }
-                fclose(sf);
-            }
-            if (is_live && access(dev->path, R_OK | W_OK) == 0) {
-                int flags = O_RDWR | (dev->use_o_direct ? O_DIRECT : 0);
-                int new_fd = open(dev->path, flags);
-                if (new_fd >= 0) {
-                    dup2(new_fd, dev->fd);
-                    close(new_fd);
-                    /* Issue Get Features (Number of Queues) + I/O Flush via _do_sync_command */
-                    if (nvme_cdb_do_sync_command(dev, &sync_cdb, NULL, 10000) == 0) {
-                        timing.sync_admin_cmds_sent++;
-                    }
-                    if (nvme_cdb_do_sync_command(dev, &tur_cdb, NULL, 10000) == 0) {
-                        timing.sync_admin_cmds_sent++;
-                    }
-                    queues_ok = true;
-                    break;
-                }
-            }
-            nvme_sleep_us(10000);
-        }
+        /* Phase C: Synchronous Queue Verification CDBs:
+         * 4. SYNCHRONIZE CACHE(16) (91 00 ...) -> Admin Get Features Number of Queues (opcode 0x0A, FID=0x07)
+         * 5. TEST UNIT READY       (00 00 ...) -> NVM I/O Flush (opcode 0x00) */
+        int q_rc = nvme_cdb_do_sync_command(dev, &sync_cdb, NULL, 20000);
+        timing.sync_admin_cmds_sent++;
+        int tur2_rc = nvme_cdb_do_sync_command(dev, &tur_cdb, NULL, 20000);
+        timing.sync_admin_cmds_sent++;
 
         uint64_t t_q_ready_us = nvme_now_us();
         timing.queue_ready_us = (t_q_ready_us >= t0_us) ? (t_q_ready_us - t0_us) : timing.drive_ready_us;
 
-        if (!queues_ok) {
-            fprintf(stderr, "[ERROR] %s: Queue not ready after 20 seconds following CDB nvme_reset\n", dev->path);
+        if (q_rc < 0 || tur2_rc < 0) {
+            fprintf(stderr, "[ERROR] %s: Queue not ready after 20 seconds following CDB nvme_reset (q_rc=%d, flush_rc=%d)\n",
+                    dev->path, q_rc, tur2_rc);
             timing.sync_cmd_status = -ETIMEDOUT;
             atomic_fetch_add(&dev->reset_timeout_errors, 1);
             rc = -ETIMEDOUT;
@@ -797,11 +813,13 @@ int nvme_cdb_passthru_reset(nvme_device_t *dev, nvme_reset_type_t reset_type,
         timing.device_on_bus_us   = nvme_now_us() - t0_us;
         timing.drive_not_ready_us = timing.device_on_bus_us;
 
-        /* Execute the 4 translator sync CDB commands (_do_sync_command) */
+        /* Execute translator sync CDB commands (_do_sync_command) */
+        nvme_cdb_do_sync_command(dev, &tur_cdb,  NULL,      30000);
+        nvme_cdb_do_sync_command(dev, &pm_cdb,   NULL,      30000);
         nvme_cdb_do_sync_command(dev, &ssu_cdb,  admin_buf, 30000);
         nvme_cdb_do_sync_command(dev, &inq_cdb,  admin_buf, 30000);
         nvme_cdb_do_sync_command(dev, &log_cdb,  admin_buf, 30000);
-        timing.sync_admin_cmds_sent += 3;
+        timing.sync_admin_cmds_sent += 5;
         nvme_sleep_us(4000);
         timing.drive_ready_us = nvme_now_us() - t0_us;
 
@@ -832,8 +850,8 @@ int nvme_device_trigger_reset(nvme_device_t *dev, nvme_reset_type_t reset_type) 
     atomic_store(&dev->reset_window_until_ns, nvme_now_ns() + 2000000000ULL);
 
     int rc = 0;
-    if (dev->io_mode == IO_MODE_CDB) {
-        /* Execute CDB / _do_sync_command translator reset sequence (Slice 0 nvme_reset) */
+    if (dev->io_mode == IO_MODE_CDB || reset_type == RESET_CDB) {
+        /* Execute pure CDB / _do_sync_command translator reset sequence (NO kernel reset_controller) */
         rc = nvme_cdb_passthru_reset(dev, reset_type, NULL);
     } else if (dev->is_nvme_dev && dev->nvme_ctrl_path[0] != '\0') {
         if (reset_type == RESET_NVME) {

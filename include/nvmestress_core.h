@@ -28,8 +28,9 @@ typedef enum {
 /* Reset mechanism */
 typedef enum {
     RESET_NONE = 0,
-    RESET_NVME = 1,
-    RESET_PCIE = 2
+    RESET_NVME = 1, /* Linux NVMe controller reset (NVME_IOCTL_RESET / reset_controller) */
+    RESET_PCIE = 2, /* PCIe bus remove/rescan */
+    RESET_CDB  = 3  /* Direct SCSI/NVMe CDB Passthrough Reset (_do_sync_command via NVME_IOCTL_ADMIN_CMD/IO_CMD, no kernel reset_controller) */
 } nvme_reset_type_t;
 
 /* Command Submission / Implementer Mode */
