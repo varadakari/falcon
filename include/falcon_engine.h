@@ -131,7 +131,9 @@ typedef struct {
     uint64_t           io_errors;
     uint64_t           reset_io_errors;
     uint64_t           resets_triggered;
+    uint64_t           cdb_resets_triggered;
     double             last_reset_recovery_ms;
+    nvme_reset_timing_t last_reset_timing;
     char               first_error_detail[256];
 
     nvme_lat_summary_t read_lat;

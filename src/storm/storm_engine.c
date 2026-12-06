@@ -560,7 +560,8 @@ static void *storm_worker_entry(void *arg) {
         pthread_rwlock_unlock(&sh->cfg_lock);
 
         if (!atomic_load_explicit(&sh->stop_flag, memory_order_relaxed) &&
-            !atomic_load_explicit(&sh->dev->reset_in_progress, memory_order_relaxed)) {
+            (sh->dev->io_mode == IO_MODE_CDB ||
+             !atomic_load_explicit(&sh->dev->reset_in_progress, memory_order_relaxed))) {
             for (int i = 0; i < target_qd && in_flight < target_qd; i++) {
                 if (slots[i].in_use) continue;
 

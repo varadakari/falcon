@@ -213,11 +213,20 @@ int main(int argc, char **argv) {
                (unsigned long long)res.miscompare_errors,
                (unsigned long long)res.stale_errors,
                (unsigned long long)res.misdirect_errors);
-        printf(" Bus Resets    : Triggered=%llu | ResetAborts=%llu | LastRecovery=%.2f ms | UnexpectedIOErr=%llu\n",
+        printf(" Bus Resets    : Triggered=%llu (CDB=%llu) | ResetAborts=%llu | LastRecovery=%.2f ms | UnexpectedIOErr=%llu\n",
                (unsigned long long)res.resets_triggered,
+               (unsigned long long)res.cdb_resets_triggered,
                (unsigned long long)res.reset_io_errors,
                res.last_reset_recovery_ms,
                (unsigned long long)res.io_errors);
+        if (res.cdb_resets_triggered > 0) {
+            printf(" Reset Timing  : CDB=[%s] | Lost=%llu us | OnBus=%llu us | DrvReady=%llu us | QueueReady=%llu us\n",
+                   res.last_reset_timing.reset_cdb_hex,
+                   (unsigned long long)res.last_reset_timing.device_lost_us,
+                   (unsigned long long)res.last_reset_timing.device_on_bus_us,
+                   (unsigned long long)res.last_reset_timing.drive_ready_us,
+                   (unsigned long long)res.last_reset_timing.queue_ready_us);
+        }
         printf("--------------------------------------------------------------------------------\n");
         printf(" LBA Segment Activity (0..%d):\n", res.num_segments - 1);
         for (int s = 0; s < res.num_segments; s++) {

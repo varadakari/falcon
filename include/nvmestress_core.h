@@ -40,19 +40,33 @@ typedef enum {
 
 /* 16-byte SCSI CDB -> 64-byte NVMe Submission Queue Entry descriptor (matches Chameleon nvme_scsi_implementer) */
 typedef struct {
-    uint8_t  cdb[16];          /* 16-byte SCSI CDB: 0x88 READ(16), 0x8A WRITE(16), 0x42 UNMAP */
+    uint8_t  cdb[16];          /* 16-byte SCSI CDB: 0x88 READ(16), 0x8A WRITE(16), 0x42 UNMAP, 0x1B START STOP UNIT */
+    uint8_t  cdb_len;          /* CDB length in bytes (6, 10, or 16) */
     char     cdb_hex[56];      /* Formatted "88 00 00 00 00 05 a3 8a 0f a7 00 00 00 79 00 00" */
-    uint8_t  nvme_opcode;      /* 0x02 Read, 0x01 Write, 0x09 Dataset Management */
-    uint32_t nsid;             /* Namespace ID (default 1) */
+    uint8_t  nvme_opcode;      /* 0x02 Read, 0x01 Write, 0x09 DSM, 0x06 Identify, 0x0A Get Features, 0x00 Flush */
+    bool     is_admin;         /* True if translated to NVMe Admin SQE (_do_sync_command) */
+    uint32_t nsid;             /* Namespace ID (default 1, or 0 / 0xFFFFFFFF for Admin) */
     uint64_t slba;             /* Starting hardware LBA */
     uint32_t nlb;              /* 0-based number of logical blocks (cdw12 & 0xFFFF) */
-    uint32_t cdw10;            /* Lower 32 bits of SLBA */
-    uint32_t cdw11;            /* Upper 32 bits of SLBA */
+    uint32_t cdw10;            /* Lower 32 bits of SLBA or Admin CDW10 */
+    uint32_t cdw11;            /* Upper 32 bits of SLBA or Admin CDW11 */
     uint32_t cdw12;            /* NLB (0-based) | flags */
     uint32_t data_len;         /* Transfer length in bytes */
-    uint32_t timeout_ms;       /* Command timeout in ms (10000ms for I/O, 30000ms for Admin/Reset) */
+    uint32_t timeout_ms;       /* Command timeout in ms (10000ms for I/O, 30000ms for Admin/Reset _do_sync_command) */
     int      status;           /* NVMe completion status / errno */
 } nvme_cdb_cmd_t;
+
+/* Chameleon nvme_reset_timing_statistics breakdown (matches Slice 0 nvme_reset telemetry) */
+typedef struct {
+    uint64_t device_lost_us;       /* device_lost_duration */
+    uint64_t device_on_bus_us;     /* device_on_bus_duration */
+    uint64_t drive_not_ready_us;   /* drive_not_ready_duration */
+    uint64_t drive_ready_us;       /* drive_ready_duration */
+    uint64_t queue_ready_us;       /* queue_ready_duration */
+    uint32_t sync_admin_cmds_sent; /* Number of _do_sync_command Admin/CDB commands issued during reset */
+    int      sync_cmd_status;      /* 0 on success, -ETIMEDOUT (4000000000010005) on _do_sync_command timeout */
+    char     reset_cdb_hex[56];    /* Primary SCSI Reset/Sync CDB issued on Slice 0 */
+} nvme_reset_timing_t;
 
 /* 64-byte deterministic sector/block stamp header */
 typedef struct __attribute__((packed)) {
@@ -110,10 +124,13 @@ typedef struct {
 
     /* Reset simulation & tracking */
     _Atomic bool     reset_in_progress;
+    _Atomic bool     queues_ready;       /* False while controller & I/O queues are re-initializing during CDB reset */
     _Atomic uint64_t reset_window_until_ns;
     _Atomic uint64_t reset_count;
+    _Atomic uint64_t cdb_reset_count;    /* Resets executed via CDB / _do_sync_command sequence */
     _Atomic uint64_t reset_timeout_errors;
     _Atomic uint64_t last_reset_recovery_us;
+    nvme_reset_timing_t last_reset_timing;
     pthread_mutex_t  reset_lock;
 } nvme_device_t;
 
@@ -168,6 +185,12 @@ int  nvme_tune_system(nvme_device_t *dev, bool enable);
 /* Direct CDB & NVMe Passthrough Engine (nvme_scsi_implementer compatible) */
 void    nvme_build_scsi_cdb16(uint8_t opcode_scsi, uint64_t slba_hw, uint32_t transfer_blocks_hw,
                               uint32_t nsid, uint32_t data_len, nvme_cdb_cmd_t *cmd_out);
+void    nvme_build_scsi_reset_cdb(uint8_t scsi_opcode, uint32_t nsid, nvme_cdb_cmd_t *cmd_out);
+int     nvme_cdb_do_sync_command(nvme_device_t *dev, const nvme_cdb_cmd_t *cdb_cmd,
+                                 void *data_buf, uint32_t timeout_ms);
+int     nvme_cdb_passthru_reset(nvme_device_t *dev, nvme_reset_type_t reset_type,
+                                nvme_reset_timing_t *timing_out);
+bool    nvme_cdb_wait_queue_ready(nvme_device_t *dev, uint32_t timeout_ms);
 ssize_t nvme_cdb_passthru_io(nvme_device_t *dev, void *buf, size_t io_size,
                              uint64_t offset_bytes, bool is_write, nvme_cdb_cmd_t *cmd_trace_out);
 ssize_t nvme_io_sync(nvme_device_t *dev, void *buf, size_t io_size,

@@ -448,14 +448,22 @@ static void handle_io_completion(falcon_worker_t *w, uint64_t start_lba, uint64_
     }
 
     if (!ok) {
-        bool in_reset = atomic_load_explicit(&sh->dev->reset_in_progress, memory_order_relaxed) ||
-                        (nvme_now_ns() <= atomic_load_explicit(&sh->dev->reset_window_until_ns, memory_order_relaxed));
+        bool queue_timeout = (sh->dev->io_mode == IO_MODE_CDB &&
+                              !atomic_load_explicit(&sh->dev->queues_ready, memory_order_relaxed) &&
+                              errno == ETIMEDOUT);
+        bool in_reset = !queue_timeout &&
+                        (atomic_load_explicit(&sh->dev->reset_in_progress, memory_order_relaxed) ||
+                         (nvme_now_ns() <= atomic_load_explicit(&sh->dev->reset_window_until_ns, memory_order_relaxed)));
         if (in_reset) {
             w->reset_io_errors++;
         } else {
             w->io_errors++;
             char msg[256];
-            if (sh->dev->io_mode == IO_MODE_CDB) {
+            if (queue_timeout) {
+                snprintf(msg, sizeof(msg),
+                         "Stream %s execute_io / get_cmd_index: Queue not ready after 20 seconds",
+                         w->scfg.name);
+            } else if (sh->dev->io_mode == IO_MODE_CDB) {
                 pthread_mutex_lock(&sh->dev->last_cdb_lock);
                 nvme_cdb_cmd_t err_cdb = sh->dev->last_error_cdb;
                 pthread_mutex_unlock(&sh->dev->last_cdb_lock);
@@ -525,7 +533,8 @@ static void run_sync_worker(falcon_worker_t *w) {
     }
 
     while (!atomic_load_explicit(&sh->stop_flag, memory_order_relaxed)) {
-        if (atomic_load_explicit(&sh->dev->reset_in_progress, memory_order_relaxed)) {
+        if (sh->dev->io_mode != IO_MODE_CDB &&
+            atomic_load_explicit(&sh->dev->reset_in_progress, memory_order_relaxed)) {
             nvme_sleep_us(1000);
             continue;
         }
@@ -845,8 +854,10 @@ int falcon_run(const falcon_config_t *cfg, falcon_results_t *results_out) {
 
     results_out->cdb_cmds_issued        = atomic_load(&dev.cdb_cmds_issued);
     results_out->resets_triggered       = atomic_load(&dev.reset_count);
+    results_out->cdb_resets_triggered   = atomic_load(&dev.cdb_reset_count);
     results_out->io_errors             += atomic_load(&dev.reset_timeout_errors);
     results_out->last_reset_recovery_ms = (double)atomic_load(&dev.last_reset_recovery_us) / 1000.0;
+    results_out->last_reset_timing      = dev.last_reset_timing;
     snprintf(results_out->first_error_detail, sizeof(results_out->first_error_detail),
              "%s", shared.first_error);
 
@@ -930,7 +941,17 @@ int falcon_write_json_report(const char *path, const falcon_config_t *cfg,
     fprintf(fp, "    \"io_errors\": %llu,\n", (unsigned long long)res->io_errors);
     fprintf(fp, "    \"reset_io_errors\": %llu,\n", (unsigned long long)res->reset_io_errors);
     fprintf(fp, "    \"resets_triggered\": %llu,\n", (unsigned long long)res->resets_triggered);
+    fprintf(fp, "    \"cdb_resets_triggered\": %llu,\n", (unsigned long long)res->cdb_resets_triggered);
     fprintf(fp, "    \"last_reset_recovery_ms\": %.2f,\n", res->last_reset_recovery_ms);
+    fprintf(fp, "    \"nvme_reset_timing_statistics\": {\n");
+    fprintf(fp, "      \"reset_cdb\": \"%s\",\n", res->last_reset_timing.reset_cdb_hex);
+    fprintf(fp, "      \"sync_admin_cmds_sent\": %u,\n", res->last_reset_timing.sync_admin_cmds_sent);
+    fprintf(fp, "      \"device_lost_duration_us\": %llu,\n", (unsigned long long)res->last_reset_timing.device_lost_us);
+    fprintf(fp, "      \"device_on_bus_duration_us\": %llu,\n", (unsigned long long)res->last_reset_timing.device_on_bus_us);
+    fprintf(fp, "      \"drive_not_ready_duration_us\": %llu,\n", (unsigned long long)res->last_reset_timing.drive_not_ready_us);
+    fprintf(fp, "      \"drive_ready_duration_us\": %llu,\n", (unsigned long long)res->last_reset_timing.drive_ready_us);
+    fprintf(fp, "      \"queue_ready_duration_us\": %llu\n", (unsigned long long)res->last_reset_timing.queue_ready_us);
+    fprintf(fp, "    },\n");
     fprintf(fp, "    \"first_error_detail\": \"%s\"\n", res->first_error_detail);
     fprintf(fp, "  },\n");
     fprintf(fp, "  \"segments\": [\n");

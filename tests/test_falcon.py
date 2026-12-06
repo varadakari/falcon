@@ -115,8 +115,10 @@ class TestFalconSuite(unittest.TestCase):
         class _CCdbCmd(ctypes.Structure):
             _fields_ = [
                 ("cdb", ctypes.c_uint8 * 16),
+                ("cdb_len", ctypes.c_uint8),
                 ("cdb_hex", ctypes.c_char * 56),
                 ("nvme_opcode", ctypes.c_uint8),
+                ("is_admin", ctypes.c_bool),
                 ("nsid", ctypes.c_uint32),
                 ("slba", ctypes.c_uint64),
                 ("nlb", ctypes.c_uint32),
@@ -177,7 +179,34 @@ class TestFalconSuite(unittest.TestCase):
         self.assertEqual(wr_cmd.cdw11, 0x00000003)
         self.assertEqual(wr_cmd.cdw12, 0x000000FF)
 
-        # 3. Run Falcon in CDB mode (`io_mode="cdb"`) and verify CDB telemetry
+        # 3. Verify CDB Reset / Admin commands (START STOP UNIT 0x1B, LOG SENSE 0x4D, SYNCHRONIZE CACHE 0x91)
+        lib.nvme_build_scsi_reset_cdb.argtypes = [
+            ctypes.c_uint8,
+            ctypes.c_uint32,
+            ctypes.POINTER(_CCdbCmd),
+        ]
+        lib.nvme_build_scsi_reset_cdb.restype = None
+
+        ssu_cmd = _CCdbCmd()
+        lib.nvme_build_scsi_reset_cdb(0x1B, 1, ctypes.byref(ssu_cmd))
+        self.assertEqual(ssu_cmd.cdb_hex.decode("utf-8"), "1b 00 00 00 01 00")
+        self.assertTrue(ssu_cmd.is_admin)
+        self.assertEqual(ssu_cmd.nvme_opcode, 0x06)  # Identify Controller
+        self.assertEqual(ssu_cmd.cdw10, 0x00000001)
+        self.assertEqual(ssu_cmd.timeout_ms, 30000)
+
+        log_cmd = _CCdbCmd()
+        lib.nvme_build_scsi_reset_cdb(0x4D, 1, ctypes.byref(log_cmd))
+        self.assertEqual(
+            log_cmd.cdb_hex.decode("utf-8"),
+            "4d 00 4d 00 00 00 00 00 20 00",
+        )
+        self.assertTrue(log_cmd.is_admin)
+        self.assertEqual(log_cmd.nvme_opcode, 0x02)  # Get Log Page
+        self.assertEqual(log_cmd.nsid, 0xFFFFFFFF)
+        self.assertEqual(log_cmd.cdw10, 0x007F0002)
+
+        # 4. Run Falcon in CDB mode (`io_mode="cdb"`) with bus_resets=1 and verify CDB reset timing statistics
         cfg = FalconConfig(
             device_path=self.sim_file,
             sim_size_mb=16,
@@ -191,6 +220,14 @@ class TestFalconSuite(unittest.TestCase):
         self.assertTrue(res.passed)
         self.assertGreater(res.metrics["cdb_cmds_issued"], 0)
         self.assertEqual(res.integrity["miscompare_errors"], 0)
+        self.assertEqual(res.integrity["resets_triggered"], 1)
+        self.assertEqual(res.integrity["cdb_resets_triggered"], 1)
+        timing = res.integrity["nvme_reset_timing_statistics"]
+        self.assertEqual(timing["reset_cdb"], "1b 00 00 00 01 00")
+        self.assertGreaterEqual(timing["sync_admin_cmds_sent"], 5)
+        self.assertGreater(timing["device_lost_duration_us"], 0)
+        self.assertGreater(timing["drive_ready_duration_us"], 0)
+        self.assertGreater(timing["queue_ready_duration_us"], 0)
 
 
 
