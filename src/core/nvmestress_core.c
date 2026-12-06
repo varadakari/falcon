@@ -745,13 +745,10 @@ int nvme_cdb_passthru_reset(nvme_device_t *dev, nvme_reset_type_t reset_type,
             rc = write_sysfs_str("/sys/bus/pci/rescan", "1\n");
         }
 
-        /* Phase A: Pre-reset synchronous I/O Flush + Power State CDB (_do_sync_command) */
+        /* Phase A: Pre-reset synchronous I/O Flush CDB (_do_sync_command) */
         int flush_rc = nvme_cdb_do_sync_command(dev, &tur_cdb, NULL, 30000);
         timing.sync_admin_cmds_sent++;
-        int pm_rc = nvme_cdb_do_sync_command(dev, &pm_cdb, NULL, 30000);
-        timing.sync_admin_cmds_sent++;
         (void)flush_rc;
-        (void)pm_rc;
 
         uint64_t t_lost_us = nvme_now_us();
         timing.device_lost_us     = (t_lost_us >= t0_us) ? (t_lost_us - t0_us) : 1;

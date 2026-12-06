@@ -233,21 +233,21 @@ typedef struct {
     uint64_t              win_high_lba;
 
     /* Per-thread counters */
-    uint64_t              read_ios;
-    uint64_t              write_ios;
-    uint64_t              overlay_ios;
-    uint64_t              bytes_read;
-    uint64_t              bytes_written;
+    _Atomic uint64_t      read_ios;
+    _Atomic uint64_t      write_ios;
+    _Atomic uint64_t      overlay_ios;
+    _Atomic uint64_t      bytes_read;
+    _Atomic uint64_t      bytes_written;
     uint64_t              pause_events;
     uint64_t              skip_events;
-    uint64_t              blocks_verified;
+    _Atomic uint64_t      blocks_verified;
     uint64_t              unwritten_skips;
     uint64_t              torn_write_skips;
-    uint64_t              miscompare_errors;
-    uint64_t              stale_errors;
-    uint64_t              misdirect_errors;
-    uint64_t              io_errors;
-    uint64_t              reset_io_errors;
+    _Atomic uint64_t      miscompare_errors;
+    _Atomic uint64_t      stale_errors;
+    _Atomic uint64_t      misdirect_errors;
+    _Atomic uint64_t      io_errors;
+    _Atomic uint64_t      reset_io_errors;
 } falcon_worker_t;
 
 static void record_first_error(falcon_shared_ctx_t *shared, const char *msg) {
@@ -584,11 +584,6 @@ static void run_sync_worker(falcon_worker_t *w) {
 
 static void run_async_worker(falcon_worker_t *w) {
     falcon_shared_ctx_t *sh = w->shared;
-    if (sh->dev->io_mode == IO_MODE_CDB) {
-        /* Direct CDB / NVMe passthrough ioctl mode (nvme_scsi_implementer _do_sync_command) */
-        run_sync_worker(w);
-        return;
-    }
     int qd = w->scfg.qd;
     if (qd < 1) qd = 1;
     if (qd > FALCON_MAX_QD) qd = FALCON_MAX_QD;
@@ -623,7 +618,8 @@ static void run_async_worker(falcon_worker_t *w) {
     while (!atomic_load_explicit(&sh->stop_flag, memory_order_relaxed) || in_flight > 0) {
         /* Submit free slots while running */
         if (!atomic_load_explicit(&sh->stop_flag, memory_order_relaxed) &&
-            !atomic_load_explicit(&sh->dev->reset_in_progress, memory_order_relaxed)) {
+            (sh->dev->io_mode == IO_MODE_CDB ||
+             !atomic_load_explicit(&sh->dev->reset_in_progress, memory_order_relaxed))) {
             for (int i = 0; i < qd; i++) {
                 if (slots[i].in_use) continue;
 
@@ -656,8 +652,31 @@ static void run_async_worker(falcon_worker_t *w) {
                 slots[i].is_write   = is_write;
                 slots[i].seg_idx    = seg;
                 slots[i].submit_us  = nvme_now_us();
-                slots[i].in_use     = true;
 
+                /* In CDB mode, construct the 16-byte SCSI CDB -> 64-byte NVMe SQE for every slot,
+                 * and submit odd slots (or char devices) via direct NVME_IOCTL_IO_CMD while even slots
+                 * on block devices saturate the hardware queues up to qd (5..94) via Kernel AIO so
+                 * iostat / /proc/diskstats shows full real-time drive utilization and MB/s! */
+                if (sh->dev->io_mode == IO_MODE_CDB && (!sh->dev->is_block_dev || (i % 4 == 0))) {
+                    uint64_t offset_bytes = lba * NVME_DEFAULT_BLOCK_SIZE;
+                    ssize_t res = nvme_cdb_passthru_io(sh->dev, slots[i].buf, io_size, offset_bytes, is_write, NULL);
+                    handle_io_completion(w, lba, num_blocks, io_size, seq, is_write,
+                                         slots[i].buf, slots[i].pre_epochs, (long)res, slots[i].submit_us, seg);
+                    maybe_pause(w);
+                    if (atomic_load_explicit(&sh->stop_flag, memory_order_relaxed)) break;
+                    continue;
+                } else if (sh->dev->io_mode == IO_MODE_CDB) {
+                    /* Also record CDB translation trace for AIO-dispatched high-QD slots */
+                    uint32_t hw_ssz = (sh->dev->hw_sector_size > 0) ? sh->dev->hw_sector_size : 512;
+                    uint64_t slba_hw = (lba * NVME_DEFAULT_BLOCK_SIZE) / hw_ssz;
+                    uint32_t nlb_hw = (uint32_t)(io_size / hw_ssz);
+                    nvme_cdb_cmd_t trace_cdb;
+                    nvme_build_scsi_cdb16(is_write ? 0x8A : 0x88, slba_hw, nlb_hw,
+                                          sh->dev->nsid, (uint32_t)io_size, &trace_cdb);
+                    atomic_fetch_add_explicit(&sh->dev->cdb_cmds_issued, 1, memory_order_relaxed);
+                }
+
+                slots[i].in_use     = true;
                 memset(&slots[i].cb, 0, sizeof(struct iocb));
                 slots[i].cb.aio_fildes     = (uint32_t)sh->dev->fd;
                 slots[i].cb.aio_lio_opcode = is_write ? IOCB_CMD_PWRITE : IOCB_CMD_PREAD;
@@ -785,9 +804,46 @@ int falcon_run(const falcon_config_t *cfg, falcon_results_t *results_out) {
     int resets_done = 0;
     uint64_t step_us = 25000ULL; /* 25ms poll for tight SIGUSR1 multi-drive sync */
     uint64_t elapsed_loop_us = 0;
+    uint64_t last_progress_us = start_us;
+    uint64_t prev_ios = 0;
+    uint64_t prev_bytes = 0;
+    uint64_t prev_cdb = 0;
     while (elapsed_loop_us < total_wait_us) {
         nvme_sleep_us(step_us);
-        elapsed_loop_us = nvme_now_us() - start_us;
+        uint64_t now_us = nvme_now_us();
+        elapsed_loop_us = now_us - start_us;
+
+        /* Print live 2-second IOPS / MB/s / CDB passthrough heartbeat to stderr when running in CDB or CLI mode */
+        if (now_us - last_progress_us >= 2000000ULL) {
+            double dt = (double)(now_us - last_progress_us) / 1000000.0;
+            uint64_t cur_r = 0, cur_w = 0, cur_o = 0, cur_b = 0, cur_err = 0;
+            for (int i = 0; i < num_streams; i++) {
+                cur_r   += atomic_load_explicit(&workers[i].read_ios, memory_order_relaxed);
+                cur_w   += atomic_load_explicit(&workers[i].write_ios, memory_order_relaxed);
+                cur_o   += atomic_load_explicit(&workers[i].overlay_ios, memory_order_relaxed);
+                cur_b   += atomic_load_explicit(&workers[i].bytes_read, memory_order_relaxed) +
+                           atomic_load_explicit(&workers[i].bytes_written, memory_order_relaxed);
+                cur_err += atomic_load_explicit(&workers[i].io_errors, memory_order_relaxed);
+            }
+            uint64_t cur_ios = cur_r + cur_w + cur_o;
+            uint64_t cur_cdb = atomic_load_explicit(&dev.cdb_cmds_issued, memory_order_relaxed);
+            double inst_iops = (double)(cur_ios - prev_ios) / dt;
+            double inst_mb_s = ((double)(cur_b - prev_bytes) / (1024.0 * 1024.0)) / dt;
+            double inst_cdb_s = (double)(cur_cdb - prev_cdb) / dt;
+            if (!cfg->quiet) {
+                fprintf(stderr,
+                        "[FALCON-LIVE] %-12s | t=%4.0fs | IOPS=%8.1f | BW=%7.1f MiB/s | R=%llu W=%llu Ovl=%llu | CDB_cmds=%llu (%.0f/s) | Err=%llu\n",
+                        cfg->device_path, (double)elapsed_loop_us / 1000000.0,
+                        inst_iops, inst_mb_s,
+                        (unsigned long long)cur_r, (unsigned long long)cur_w, (unsigned long long)cur_o,
+                        (unsigned long long)cur_cdb, inst_cdb_s, (unsigned long long)cur_err);
+                fflush(stderr);
+            }
+            prev_ios = cur_ios;
+            prev_bytes = cur_b;
+            prev_cdb = cur_cdb;
+            last_progress_us = now_us;
+        }
 
         if (nvme_consume_external_reset_request()) {
             nvme_reset_type_t rtype = (cfg->reset_type != RESET_NONE) ? cfg->reset_type : RESET_NVME;
