@@ -369,7 +369,7 @@ class MultiDriveHarness:
             for line in proc.stderr:
                 stderr_lines.append(line)
                 if self.verbose_reset_logs and (
-                    "[CDB-RESET]" in line or "[ERROR]" in line or "[WARN]" in line
+                    "[CDB-" in line or "[FALCON-LIVE]" in line or "[ERROR]" in line or "[WARN]" in line
                 ):
                     print(line.rstrip(), flush=True)
 

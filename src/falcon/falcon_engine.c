@@ -830,7 +830,7 @@ int falcon_run(const falcon_config_t *cfg, falcon_results_t *results_out) {
             double inst_iops = (double)(cur_ios - prev_ios) / dt;
             double inst_mb_s = ((double)(cur_b - prev_bytes) / (1024.0 * 1024.0)) / dt;
             double inst_cdb_s = (double)(cur_cdb - prev_cdb) / dt;
-            if (!cfg->quiet) {
+            if (!cfg->quiet || cfg->io_mode == IO_MODE_CDB) {
                 fprintf(stderr,
                         "[FALCON-LIVE] %-12s | t=%4.0fs | IOPS=%8.1f | BW=%7.1f MiB/s | R=%llu W=%llu Ovl=%llu | CDB_cmds=%llu (%.0f/s) | Err=%llu\n",
                         cfg->device_path, (double)elapsed_loop_us / 1000000.0,

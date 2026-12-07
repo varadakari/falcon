@@ -546,10 +546,46 @@ void nvme_build_scsi_reset_cdb(uint8_t scsi_opcode, uint32_t nsid, nvme_cdb_cmd_
     }
 }
 
+static const char *cdb_scsi_op_name(uint8_t scsi_op) {
+    switch (scsi_op) {
+        case 0x88: return "READ(16)";
+        case 0x8A: return "WRITE(16)";
+        case 0x42: return "UNMAP";
+        case 0x1B: return "START_STOP_UNIT";
+        case 0xEC: return "POWER_STATE_CYCLE";
+        case 0x12: return "INQUIRY";
+        case 0x4D: return "LOG_SENSE";
+        case 0x91: return "SYNCHRONIZE_CACHE(16)";
+        case 0x00: return "TEST_UNIT_READY";
+        default:   return "SCSI_CDB";
+    }
+}
+
+static const char *cdb_nvme_op_name(uint8_t nvme_op, bool is_admin) {
+    if (is_admin) {
+        switch (nvme_op) {
+            case 0x02: return "Admin_Get_Log_Page";
+            case 0x06: return "Admin_Identify";
+            case 0x09: return "Admin_Set_Features";
+            case 0x0A: return "Admin_Get_Features";
+            default:   return "Admin_Cmd";
+        }
+    } else {
+        switch (nvme_op) {
+            case 0x00: return "NVM_Flush";
+            case 0x01: return "NVM_Write";
+            case 0x02: return "NVM_Read";
+            case 0x09: return "NVM_DSM";
+            default:   return "NVM_IO_Cmd";
+        }
+    }
+}
+
 int nvme_cdb_do_sync_command(nvme_device_t *dev, const nvme_cdb_cmd_t *cdb_cmd,
                              void *data_buf, uint32_t timeout_ms) {
     if (!dev || !cdb_cmd) return -EINVAL;
     atomic_fetch_add_explicit(&dev->cdb_cmds_issued, 1, memory_order_relaxed);
+    uint64_t t_start_us = nvme_now_us();
 
     if (dev->is_block_dev || dev->is_char_dev || dev->is_nvme_dev) {
         struct nvme_passthru_cmd nvme_cmd;
@@ -565,15 +601,30 @@ int nvme_cdb_do_sync_command(nvme_device_t *dev, const nvme_cdb_cmd_t *cdb_cmd,
         nvme_cmd.timeout_ms = timeout_ms ? timeout_ms : cdb_cmd->timeout_ms;
 
         int target_fd = (cdb_cmd->is_admin && dev->ctrl_fd >= 0) ? dev->ctrl_fd : dev->fd;
+        const char *target_dev = (cdb_cmd->is_admin && dev->ctrl_fd >= 0 && dev->nvme_ctrl_dev[0]) ?
+                                 dev->nvme_ctrl_dev : dev->path;
         unsigned long req = cdb_cmd->is_admin ? NVME_IOCTL_ADMIN_CMD : NVME_IOCTL_IO_CMD;
+        const char *ioctl_name = cdb_cmd->is_admin ? "NVME_IOCTL_ADMIN_CMD" : "NVME_IOCTL_IO_CMD";
 
         int rc = ioctl(target_fd, req, &nvme_cmd);
         if (rc < 0 && cdb_cmd->is_admin && target_fd != dev->fd && dev->fd >= 0) {
             /* Fallback to namespace fd if controller char device rejected or was reopened */
+            target_dev = dev->path;
             rc = ioctl(dev->fd, req, &nvme_cmd);
         }
+        uint64_t lat_us = nvme_now_us() - t_start_us;
         if (rc < 0) {
             int err = -errno;
+            fprintf(stderr,
+                    "[CDB-CMD] %-12s (via %-10s) | ioctl=%-20s | scsi=%-21s CDB=[%s] -> "
+                    "nvme_op=0x%02x (%s) nsid=0x%x cdw10=0x%08x cdw11=0x%08x cdw12=0x%08x len=%u | "
+                    "rc=%d errno=%d (%s) result=0x%08x lat=%lluus\n",
+                    dev->path, target_dev, ioctl_name,
+                    cdb_scsi_op_name(cdb_cmd->cdb[0]), cdb_cmd->cdb_hex,
+                    cdb_cmd->nvme_opcode, cdb_nvme_op_name(cdb_cmd->nvme_opcode, cdb_cmd->is_admin),
+                    cdb_cmd->nsid, cdb_cmd->cdw10, cdb_cmd->cdw11, cdb_cmd->cdw12, cdb_cmd->data_len,
+                    rc, -err, strerror(-err), nvme_cmd.result, (unsigned long long)lat_us);
+            fflush(stderr);
             atomic_fetch_add_explicit(&dev->cdb_ioctl_errors, 1, memory_order_relaxed);
             pthread_mutex_lock(&dev->last_cdb_lock);
             dev->last_error_cdb = *cdb_cmd;
@@ -581,6 +632,16 @@ int nvme_cdb_do_sync_command(nvme_device_t *dev, const nvme_cdb_cmd_t *cdb_cmd,
             pthread_mutex_unlock(&dev->last_cdb_lock);
             return err;
         }
+        fprintf(stderr,
+                "[CDB-CMD] %-12s (via %-10s) | ioctl=%-20s | scsi=%-21s CDB=[%s] -> "
+                "nvme_op=0x%02x (%s) nsid=0x%x cdw10=0x%08x cdw11=0x%08x cdw12=0x%08x len=%u | "
+                "rc=%d result=0x%08x lat=%lluus [OK]\n",
+                dev->path, target_dev, ioctl_name,
+                cdb_scsi_op_name(cdb_cmd->cdb[0]), cdb_cmd->cdb_hex,
+                cdb_cmd->nvme_opcode, cdb_nvme_op_name(cdb_cmd->nvme_opcode, cdb_cmd->is_admin),
+                cdb_cmd->nsid, cdb_cmd->cdw10, cdb_cmd->cdw11, cdb_cmd->cdw12, cdb_cmd->data_len,
+                rc, nvme_cmd.result, (unsigned long long)lat_us);
+        fflush(stderr);
         return 0;
     }
 
@@ -588,6 +649,17 @@ int nvme_cdb_do_sync_command(nvme_device_t *dev, const nvme_cdb_cmd_t *cdb_cmd,
     if (data_buf && cdb_cmd->data_len > 0) {
         memset(data_buf, 0, cdb_cmd->data_len);
     }
+    uint64_t lat_us = nvme_now_us() - t_start_us;
+    fprintf(stderr,
+            "[CDB-CMD] %-12s (via sim)       | ioctl=%-20s | scsi=%-21s CDB=[%s] -> "
+            "nvme_op=0x%02x (%s) nsid=0x%x cdw10=0x%08x cdw11=0x%08x cdw12=0x%08x len=%u | "
+            "rc=0 result=0x00000000 lat=%lluus [OK]\n",
+            dev->path, cdb_cmd->is_admin ? "NVME_IOCTL_ADMIN_CMD" : "NVME_IOCTL_IO_CMD",
+            cdb_scsi_op_name(cdb_cmd->cdb[0]), cdb_cmd->cdb_hex,
+            cdb_cmd->nvme_opcode, cdb_nvme_op_name(cdb_cmd->nvme_opcode, cdb_cmd->is_admin),
+            cdb_cmd->nsid, cdb_cmd->cdw10, cdb_cmd->cdw11, cdb_cmd->cdw12, cdb_cmd->data_len,
+            (unsigned long long)lat_us);
+    fflush(stderr);
     return 0;
 }
 
@@ -655,6 +727,15 @@ ssize_t nvme_cdb_passthru_io(nvme_device_t *dev, void *buf, size_t io_size,
         int rc = ioctl(dev->fd, NVME_IOCTL_IO_CMD, &nvme_cmd);
         if (rc < 0) {
             cptr->status = -errno;
+            fprintf(stderr,
+                    "[CDB-IO-ERR] %-12s | ioctl=NVME_IOCTL_IO_CMD | scsi=%-9s CDB=[%s] -> "
+                    "nvme_op=0x%02x nsid=0x%x slba=0x%llx cdw10=0x%08x cdw11=0x%08x cdw12=0x%08x len=%u | "
+                    "rc=%d errno=%d (%s) result=0x%08x\n",
+                    dev->path, cdb_scsi_op_name(cptr->cdb[0]), cptr->cdb_hex,
+                    cptr->nvme_opcode, cptr->nsid, (unsigned long long)cptr->slba,
+                    cptr->cdw10, cptr->cdw11, cptr->cdw12, cptr->data_len,
+                    rc, -cptr->status, strerror(-cptr->status), nvme_cmd.result);
+            fflush(stderr);
             atomic_fetch_add_explicit(&dev->cdb_ioctl_errors, 1, memory_order_relaxed);
             pthread_mutex_lock(&dev->last_cdb_lock);
             dev->last_error_cdb = *cptr;
@@ -663,11 +744,34 @@ ssize_t nvme_cdb_passthru_io(nvme_device_t *dev, void *buf, size_t io_size,
         }
         if (nvme_cmd.result != 0 && rc > 0) {
             cptr->status = rc;
+            fprintf(stderr,
+                    "[CDB-IO-ERR] %-12s | ioctl=NVME_IOCTL_IO_CMD | scsi=%-9s CDB=[%s] -> "
+                    "nvme_op=0x%02x nsid=0x%x slba=0x%llx cdw10=0x%08x cdw11=0x%08x cdw12=0x%08x len=%u | "
+                    "nvme_status=0x%x result=0x%08x\n",
+                    dev->path, cdb_scsi_op_name(cptr->cdb[0]), cptr->cdb_hex,
+                    cptr->nvme_opcode, cptr->nsid, (unsigned long long)cptr->slba,
+                    cptr->cdw10, cptr->cdw11, cptr->cdw12, cptr->data_len,
+                    rc, nvme_cmd.result);
+            fflush(stderr);
             atomic_fetch_add_explicit(&dev->cdb_ioctl_errors, 1, memory_order_relaxed);
             pthread_mutex_lock(&dev->last_cdb_lock);
             dev->last_error_cdb = *cptr;
             pthread_mutex_unlock(&dev->last_cdb_lock);
             return -1;
+        }
+        /* Log the first CDB I/O command per drive and periodic samples (every 5000th CDB command) so user sees live I/O CDBs & return values */
+        uint64_t issued = atomic_load_explicit(&dev->cdb_cmds_issued, memory_order_relaxed);
+        if (issued == 1 || (issued % 5000 == 0)) {
+            fprintf(stderr,
+                    "[CDB-IO]  %-12s | ioctl=NVME_IOCTL_IO_CMD | scsi=%-9s CDB=[%s] -> "
+                    "nvme_op=0x%02x (%s) nsid=0x%x slba=0x%llx cdw10=0x%08x cdw11=0x%08x cdw12=0x%08x len=%u | "
+                    "rc=%d result=0x%08x (cmd #%llu)\n",
+                    dev->path, cdb_scsi_op_name(cptr->cdb[0]), cptr->cdb_hex,
+                    cptr->nvme_opcode, cdb_nvme_op_name(cptr->nvme_opcode, false),
+                    cptr->nsid, (unsigned long long)cptr->slba,
+                    cptr->cdw10, cptr->cdw11, cptr->cdw12, cptr->data_len,
+                    rc, nvme_cmd.result, (unsigned long long)issued);
+            fflush(stderr);
         }
         return (ssize_t)io_size;
     }
