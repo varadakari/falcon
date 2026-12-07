@@ -796,12 +796,24 @@ int nvme_cdb_passthru_reset(nvme_device_t *dev, nvme_reset_type_t reset_type,
         if (q_rc < 0 || tur2_rc < 0) {
             fprintf(stderr, "[ERROR] %s: Queue not ready after 20 seconds following CDB nvme_reset (q_rc=%d, flush_rc=%d)\n",
                     dev->path, q_rc, tur2_rc);
+            fflush(stderr);
             timing.sync_cmd_status = -ETIMEDOUT;
             atomic_fetch_add(&dev->reset_timeout_errors, 1);
             rc = -ETIMEDOUT;
         } else {
             atomic_store_explicit(&dev->queues_ready, true, memory_order_release);
             timing.sync_cmd_status = 0;
+            uint64_t reset_num = atomic_load(&dev->cdb_reset_count) + 1;
+            fprintf(stderr,
+                    "[CDB-RESET] %-12s | reset #%llu completed | CDB=[%s] | sync_admin_cmds=%u | "
+                    "lost=%lluus on_bus=%lluus drv_ready=%lluus queue_ready=%lluus | status=OK\n",
+                    dev->path, (unsigned long long)reset_num, timing.reset_cdb_hex,
+                    timing.sync_admin_cmds_sent,
+                    (unsigned long long)timing.device_lost_us,
+                    (unsigned long long)timing.device_on_bus_us,
+                    (unsigned long long)timing.drive_ready_us,
+                    (unsigned long long)timing.queue_ready_us);
+            fflush(stderr);
         }
     } else {
         /* Simulation backend: execute full CDB translator reset sequence and record realistic timing telemetry */
@@ -827,6 +839,17 @@ int nvme_cdb_passthru_reset(nvme_device_t *dev, nvme_reset_type_t reset_type,
         timing.queue_ready_us  = nvme_now_us() - t0_us;
         timing.sync_cmd_status = 0;
         atomic_store_explicit(&dev->queues_ready, true, memory_order_release);
+        uint64_t reset_num = atomic_load(&dev->cdb_reset_count) + 1;
+        fprintf(stderr,
+                "[CDB-RESET] %-12s | reset #%llu completed | CDB=[%s] | sync_admin_cmds=%u | "
+                "lost=%lluus on_bus=%lluus drv_ready=%lluus queue_ready=%lluus | status=OK\n",
+                dev->path, (unsigned long long)reset_num, timing.reset_cdb_hex,
+                timing.sync_admin_cmds_sent,
+                (unsigned long long)timing.device_lost_us,
+                (unsigned long long)timing.device_on_bus_us,
+                (unsigned long long)timing.drive_ready_us,
+                (unsigned long long)timing.queue_ready_us);
+        fflush(stderr);
         rc = 0;
     }
 

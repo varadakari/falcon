@@ -357,14 +357,34 @@ class MultiDriveHarness:
             })
 
     def _run_cli_managed(self, cmd: List[str], dev_path: str, json_path: str) -> Tuple[int, str, str]:
-        """Launches a CLI binary via Popen, registers it for synchronized SIGUSR1 resets, and waits."""
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        """Launches a CLI binary via Popen, registers it for synchronized SIGUSR1 resets, and streams live reset/error stderr lines."""
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1)
         with self._active_procs_lock:
             self._active_procs[dev_path] = proc
+
+        stderr_lines: List[str] = []
+
+        def _read_stderr() -> None:
+            assert proc.stderr is not None
+            for line in proc.stderr:
+                stderr_lines.append(line)
+                if self.verbose_reset_logs and (
+                    "[CDB-RESET]" in line or "[ERROR]" in line or "[WARN]" in line
+                ):
+                    print(line.rstrip(), flush=True)
+
+        err_thread = threading.Thread(target=_read_stderr, daemon=True)
+        err_thread.start()
         try:
-            stdout, stderr = proc.communicate()
-            return proc.returncode, stdout, stderr
+            stdout_data = proc.stdout.read() if proc.stdout else ""
+            proc.wait()
+            err_thread.join(timeout=2.0)
+            return proc.returncode, stdout_data, "".join(stderr_lines)
         finally:
+            if proc.stdout:
+                proc.stdout.close()
+            if proc.stderr:
+                proc.stderr.close()
             with self._active_procs_lock:
                 self._active_procs.pop(dev_path, None)
 
