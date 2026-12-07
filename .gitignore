@@ -20,6 +20,9 @@ venv/
 *.tmp
 *_report.json
 xr7620_*.json
+logs/
+dist/
+*.tar.gz
 
 # Editor / OS files
 .DS_Store

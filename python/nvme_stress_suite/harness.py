@@ -25,7 +25,10 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
-import yaml
+try:
+    import yaml  # type: ignore
+except ImportError:
+    yaml = None
 
 from .falcon import DEFAULT_FALCON_BIN, FalconConfig, FalconResult, FalconRunner
 from .nvme_storm import DEFAULT_STORM_BIN, StormConfig, StormResult, StormRunner
@@ -33,6 +36,86 @@ from .nvme_storm import DEFAULT_STORM_BIN, StormConfig, StormResult, StormRunner
 
 PROTECTED_MODELS_DEFAULT = ["BOSS", "DELL BOSS", "OS", "BOOT"]
 DEFAULT_LOG_DIR = Path(__file__).resolve().parent.parent.parent / "logs"
+
+
+def _simple_yaml_parse(raw: str) -> Dict[str, Any]:
+    """
+    Zero-dependency fallback parser for simple YAML config files (scalars, 2-level nested dicts,
+    and lists of strings) when PyYAML is not installed on air-gapped target machines.
+    """
+    result: Dict[str, Any] = {}
+    stack: List[Tuple[int, Any]] = [(-1, result)]
+    lines = raw.splitlines()
+
+    def _parse_scalar(val: str) -> Any:
+        val = val.strip()
+        if (val.startswith('"') and val.endswith('"')) or (val.startswith("'") and val.endswith("'")):
+            return val[1:-1]
+        low = val.lower()
+        if low == "true":
+            return True
+        if low == "false":
+            return False
+        if low in ("null", "none"):
+            return None
+        try:
+            if "." in val:
+                return float(val)
+            return int(val)
+        except ValueError:
+            return val
+
+    for idx, line in enumerate(lines):
+        # Strip comments outside quotes
+        in_q = None
+        clean = []
+        for ch in line:
+            if ch in ('"', "'"):
+                if in_q == ch:
+                    in_q = None
+                elif in_q is None:
+                    in_q = ch
+            elif ch == "#" and in_q is None:
+                break
+            clean.append(ch)
+        s = "".join(clean).rstrip()
+        if not s.strip():
+            continue
+
+        indent = len(s) - len(s.lstrip(" "))
+        stripped = s.strip()
+
+        while len(stack) > 1 and indent <= stack[-1][0]:
+            stack.pop()
+        parent = stack[-1][1]
+
+        if stripped.startswith("- "):
+            item_val = _parse_scalar(stripped[2:])
+            if isinstance(parent, list):
+                parent.append(item_val)
+            continue
+
+        if ":" in stripped:
+            k_raw, v_raw = stripped.split(":", 1)
+            key = _parse_scalar(k_raw)
+            v_str = v_raw.strip()
+            if not v_str:
+                # Look ahead to see if child is a list or dict
+                child: Any = {}
+                for next_line in lines[idx + 1 :]:
+                    ns = next_line.split("#", 1)[0].strip()
+                    if not ns:
+                        continue
+                    if ns.startswith("- "):
+                        child = []
+                    break
+                if isinstance(parent, dict):
+                    parent[key] = child
+                    stack.append((indent, child))
+            else:
+                if isinstance(parent, dict):
+                    parent[key] = _parse_scalar(v_str)
+    return result
 
 
 def load_spec_file(path: Union[str, Path]) -> Dict[str, Any]:
@@ -43,7 +126,7 @@ def load_spec_file(path: Union[str, Path]) -> Dict[str, Any]:
 
     raw = p.read_text(encoding="utf-8")
     if p.suffix.lower() in (".yaml", ".yml"):
-        data = yaml.safe_load(raw)
+        data = yaml.safe_load(raw) if yaml is not None else _simple_yaml_parse(raw)
     elif p.suffix.lower() == ".json":
         data = json.loads(raw)
     else:
@@ -51,7 +134,7 @@ def load_spec_file(path: Union[str, Path]) -> Dict[str, Any]:
         try:
             data = json.loads(raw)
         except json.JSONDecodeError:
-            data = yaml.safe_load(raw)
+            data = yaml.safe_load(raw) if yaml is not None else _simple_yaml_parse(raw)
 
     if not isinstance(data, dict):
         raise ValueError(f"Spec file {p} must contain a top-level YAML/JSON mapping/object.")
