@@ -30,19 +30,8 @@ $(STORM_BIN): $(CORE_SRC) $(STORM_SRC) include/nvmestress_core.h include/storm_e
 	$(CC) $(CFLAGS) -o $@ $(CORE_SRC) $(STORM_SRC) $(LDFLAGS)
 
 package: all
-	@mkdir -p $(DIST_DIR)/$(PKG_NAME)/logs
-	cp -r bin lib include src python configs tests Makefile README.md run_harness.py $(DIST_DIR)/$(PKG_NAME)/
-	rm -rf $(DIST_DIR)/$(PKG_NAME)/python/nvme_stress_suite/__pycache__ $(DIST_DIR)/$(PKG_NAME)/tests/__pycache__
-	tar -czf $(PKG_TAR) -C $(DIST_DIR) $(PKG_NAME)
-	cp $(PKG_TAR) $(PKG_NAME).tar.gz
-	@echo "=================================================================="
-	@echo "Standalone package created:"
-	@echo "  - $(PKG_TAR)"
-	@echo "  - $(PKG_NAME).tar.gz"
-	@echo "Extract and run on target machine:"
-	@echo "  tar -xzf $(PKG_NAME).tar.gz && cd $(PKG_NAME)"
-	@echo "  sudo ./run_harness.py -c configs/falcon_merlin_xr7620.yaml --io-mode cdb -t 300 --reset-interval 30"
-	@echo "=================================================================="
+	@chmod +x package.sh
+	./package.sh
 
 test: all
 	python3 -m unittest discover -s tests -p "test_*.py" -v
