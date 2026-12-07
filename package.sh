@@ -26,8 +26,8 @@ echo "[2/4] Staging standalone bundle in ${STAGE_DIR}..."
 rm -rf "${STAGE_DIR}"
 mkdir -p "${STAGE_DIR}/logs"
 
-cp -r bin lib include src python configs docs tests Makefile README.md run_harness.py "${STAGE_DIR}/"
-chmod +x "${STAGE_DIR}/run_harness.py" "${STAGE_DIR}/bin/falcon" "${STAGE_DIR}/bin/nvme_storm"
+cp -r bin lib include src python configs docs tests Makefile README.md run_harness.py collect_tsecond_debug.sh "${STAGE_DIR}/"
+chmod +x "${STAGE_DIR}/run_harness.py" "${STAGE_DIR}/collect_tsecond_debug.sh" "${STAGE_DIR}/bin/falcon" "${STAGE_DIR}/bin/nvme_storm"
 
 # Clean any Python bytecode caches or temporary files from staging directory
 find "${STAGE_DIR}" -name "__pycache__" -type d -exec rm -rf {} +
