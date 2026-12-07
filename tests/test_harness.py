@@ -57,7 +57,7 @@ device_overrides:
         yaml_path.write_text(yaml_content, encoding="utf-8")
 
         spec = load_spec_file(yaml_path)
-        harness = MultiDriveHarness(spec)
+        harness = MultiDriveHarness(spec, cli_log_dir=self.base / "logs")
         report = harness.execute()
 
         self.assertTrue(report["passed"], f"Harness failed: {report}")
@@ -97,6 +97,7 @@ device_overrides:
             "--devices", self.devs[0], self.devs[1],
             "--duration", "2",
             "--nvme-resets", "2",
+            "--log-dir", str(self.base / "logs"),
             "--output", str(out_json),
         ]
         proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
@@ -115,11 +116,13 @@ device_overrides:
         merlin_spec["parameters"]["sim_size_mb"] = 16
         merlin_spec["parameters"]["num_threads"] = 8
 
+        log_dir = self.base / "logs"
         harness = MultiDriveHarness(
             spec=merlin_spec,
             cli_devices=self.devs,
             cli_duration=2,
             cli_reset_interval_sec=1,
+            cli_log_dir=log_dir,
         )
         report = harness.execute()
         self.assertTrue(report["passed"], f"Merlin customer repro failed: {report}")
@@ -129,6 +132,19 @@ device_overrides:
         self.assertGreaterEqual(report["aggregate"]["total_resets_triggered"], 4)
         for dev_res in report["device_results"]:
             self.assertGreater(dev_res["cdb_cmds_issued"], 0)
+            self.assertTrue(dev_res.get("serial_number"))
+            self.assertTrue(dev_res.get("firmware_revision"))
+
+        # Verify detailed log file in logs/ contains serial numbers, Identify data, and CDB commands
+        log_path = Path(report["log_file"])
+        self.assertTrue(log_path.exists())
+        log_text = log_path.read_text(encoding="utf-8")
+        self.assertIn("report_characteristics", log_text)
+        self.assertIn("controller_identify_data", log_text)
+        self.assertIn("serial_number", log_text)
+        self.assertIn("[NVME-ID]", log_text)
+        self.assertIn("[CDB-CMD]", log_text)
+        self.assertIn("[CDB-RESET]", log_text)
 
 
 if __name__ == "__main__":

@@ -133,6 +133,28 @@ static bool is_device_mounted(const char *path) {
     return mounted;
 }
 
+static void read_sysfs_trimmed(const char *path, char *out, size_t out_sz) {
+    out[0] = '\0';
+    FILE *f = fopen(path, "r");
+    if (!f) return;
+    if (fgets(out, (int)out_sz, f)) {
+        size_t len = strlen(out);
+        while (len > 0 && (out[len - 1] == '\n' || out[len - 1] == '\r' || out[len - 1] == ' ' || out[len - 1] == '\t')) {
+            out[--len] = '\0';
+        }
+    }
+    fclose(f);
+}
+
+static void copy_id_ascii_trimmed(char *dst, size_t dst_sz, const uint8_t *src, size_t src_len) {
+    size_t n = (src_len < dst_sz - 1) ? src_len : (dst_sz - 1);
+    memcpy(dst, src, n);
+    dst[n] = '\0';
+    while (n > 0 && (dst[n - 1] == ' ' || dst[n - 1] == '\0' || dst[n - 1] == '\n' || dst[n - 1] == '\r')) {
+        dst[--n] = '\0';
+    }
+}
+
 static void detect_nvme_sysfs(nvme_device_t *dev) {
     dev->numa_node = 0;
     dev->nvme_ctrl_path[0] = '\0';
@@ -187,23 +209,37 @@ static void detect_nvme_sysfs(nvme_device_t *dev) {
         snprintf(dev->nvme_ctrl_dev, sizeof(dev->nvme_ctrl_dev),
                  "/dev/nvme%d", ctrl_id);
 
+        /* Read serial, model, and firmware_rev from sysfs */
+        char sys_file[600];
+        snprintf(sys_file, sizeof(sys_file), "/sys/class/block/%.255s/device/serial", base);
+        read_sysfs_trimmed(sys_file, dev->serial_number, sizeof(dev->serial_number));
+        if (dev->serial_number[0] == '\0') {
+            snprintf(sys_file, sizeof(sys_file), "%s/serial", dev->nvme_ctrl_path);
+            read_sysfs_trimmed(sys_file, dev->serial_number, sizeof(dev->serial_number));
+        }
+
+        snprintf(sys_file, sizeof(sys_file), "/sys/class/block/%.255s/device/model", base);
+        read_sysfs_trimmed(sys_file, dev->model_number, sizeof(dev->model_number));
+        if (dev->model_number[0] == '\0') {
+            snprintf(sys_file, sizeof(sys_file), "%s/model", dev->nvme_ctrl_path);
+            read_sysfs_trimmed(sys_file, dev->model_number, sizeof(dev->model_number));
+        }
+
+        snprintf(sys_file, sizeof(sys_file), "/sys/class/block/%.255s/device/firmware_rev", base);
+        read_sysfs_trimmed(sys_file, dev->firmware_rev, sizeof(dev->firmware_rev));
+        if (dev->firmware_rev[0] == '\0') {
+            snprintf(sys_file, sizeof(sys_file), "%s/firmware_rev", dev->nvme_ctrl_path);
+            read_sysfs_trimmed(sys_file, dev->firmware_rev, sizeof(dev->firmware_rev));
+        }
+
         /* Safety guard: never open controller char device if model is Dell BOSS / OS drive */
-        char model_file[300], model_buf[128];
-        snprintf(model_file, sizeof(model_file), "%s/model", dev->nvme_ctrl_path);
-        FILE *mf = fopen(model_file, "r");
-        if (mf) {
-            if (fgets(model_buf, sizeof(model_buf), mf)) {
-                if (strstr(model_buf, "BOSS") != NULL || strstr(model_buf, "Dell BOSS") != NULL) {
-                    fprintf(stderr,
-                            "[WARN] Controller %s for %s has protected model '%s'; disabling controller reset fd\n",
-                            dev->nvme_ctrl_dev, dev->path, model_buf);
-                    dev->nvme_ctrl_dev[0] = '\0';
-                    dev->nvme_ctrl_path[0] = '\0';
-                    fclose(mf);
-                    return;
-                }
-            }
-            fclose(mf);
+        if (strstr(dev->model_number, "BOSS") != NULL || strstr(dev->model_number, "Dell BOSS") != NULL) {
+            fprintf(stderr,
+                    "[WARN] Controller %s for %s has protected model '%s'; disabling controller reset fd\n",
+                    dev->nvme_ctrl_dev, dev->path, dev->model_number);
+            dev->nvme_ctrl_dev[0] = '\0';
+            dev->nvme_ctrl_path[0] = '\0';
+            return;
         }
 
         char numa_file[300];
@@ -225,7 +261,97 @@ static void detect_nvme_sysfs(nvme_device_t *dev) {
                 snprintf(dev->pci_bdf, sizeof(dev->pci_bdf), "%s", bdf + 1);
             }
         }
+
+        if (dev->pci_bdf[0] != '\0') {
+            char vpath[300];
+            snprintf(vpath, sizeof(vpath), "/sys/bus/pci/devices/%s/vendor", dev->pci_bdf);
+            read_sysfs_trimmed(vpath, dev->pci_vendor_id, sizeof(dev->pci_vendor_id));
+            snprintf(vpath, sizeof(vpath), "/sys/bus/pci/devices/%s/subsystem_vendor", dev->pci_bdf);
+            read_sysfs_trimmed(vpath, dev->pci_subsys_id, sizeof(dev->pci_subsys_id));
+        }
     }
+}
+
+static void nvme_query_identify_controller(nvme_device_t *dev) {
+    if (!dev) return;
+    if (dev->is_nvme_dev || dev->is_block_dev || dev->is_char_dev) {
+        uint8_t *id_buf = (uint8_t *)nvme_alloc_aligned(4096);
+        if (id_buf) {
+            memset(id_buf, 0, 4096);
+            struct nvme_passthru_cmd id_cmd;
+            memset(&id_cmd, 0, sizeof(id_cmd));
+            id_cmd.opcode     = 0x06; /* Admin Identify */
+            id_cmd.nsid       = 0;
+            id_cmd.addr       = (uint64_t)(uintptr_t)id_buf;
+            id_cmd.data_len   = 4096;
+            id_cmd.cdw10      = 1;    /* CNS=1: Identify Controller */
+            id_cmd.timeout_ms = 10000;
+
+            int target_fd = (dev->ctrl_fd >= 0) ? dev->ctrl_fd : dev->fd;
+            int rc = ioctl(target_fd, NVME_IOCTL_ADMIN_CMD, &id_cmd);
+            if (rc < 0 && target_fd != dev->fd && dev->fd >= 0) {
+                rc = ioctl(dev->fd, NVME_IOCTL_ADMIN_CMD, &id_cmd);
+            }
+            if (rc == 0) {
+                uint16_t vid   = (uint16_t)(id_buf[0] | (id_buf[1] << 8));
+                uint16_t ssvid = (uint16_t)(id_buf[2] | (id_buf[3] << 8));
+                snprintf(dev->pci_vendor_id, sizeof(dev->pci_vendor_id), "0x%04x", vid);
+                snprintf(dev->pci_subsys_id, sizeof(dev->pci_subsys_id), "0x%04x", ssvid);
+                copy_id_ascii_trimmed(dev->serial_number, sizeof(dev->serial_number), &id_buf[4], 20);
+                copy_id_ascii_trimmed(dev->model_number,  sizeof(dev->model_number),  &id_buf[24], 40);
+                copy_id_ascii_trimmed(dev->firmware_rev,  sizeof(dev->firmware_rev),  &id_buf[64], 8);
+                uint8_t mdts = id_buf[77];
+                dev->mdts_bytes = (mdts > 0 && mdts < 20) ? (4096U << mdts) : 262144U;
+                dev->ctrl_id_num = (uint16_t)(id_buf[78] | (id_buf[79] << 8));
+                dev->nvme_version = (uint32_t)(id_buf[80] | (id_buf[81] << 8) | (id_buf[82] << 16) | (id_buf[83] << 24));
+            }
+            nvme_free_aligned(id_buf);
+        }
+    }
+    if (dev->serial_number[0] == '\0') {
+        snprintf(dev->serial_number, sizeof(dev->serial_number), "SIM_%04u_%08x",
+                 (unsigned)dev->drive_id, (unsigned)(0x17001000U + dev->drive_id));
+    }
+    if (dev->model_number[0] == '\0') {
+        snprintf(dev->model_number, sizeof(dev->model_number), "NVMe_Sim_Drive");
+    }
+    if (dev->firmware_rev[0] == '\0') {
+        snprintf(dev->firmware_rev, sizeof(dev->firmware_rev), "SIM_FW01");
+    }
+    if (dev->pci_vendor_id[0] == '\0') {
+        snprintf(dev->pci_vendor_id, sizeof(dev->pci_vendor_id), "0x1b4b");
+    }
+    if (dev->pci_subsys_id[0] == '\0') {
+        snprintf(dev->pci_subsys_id, sizeof(dev->pci_subsys_id), "0x1b4b");
+    }
+    if (dev->nvme_version == 0) {
+        dev->nvme_version = 0x00010400U;
+    }
+    if (dev->mdts_bytes == 0) {
+        dev->mdts_bytes = 262144U;
+    }
+
+    uint64_t total_lbas_hw = (dev->hw_sector_size > 0) ? (dev->total_capacity_bytes / dev->hw_sector_size) : 0;
+    fprintf(stderr,
+            "[NVME-ID]  %-12s (ctrl=%-10s bdf=%-12s) | SN=%-18s | Model=%-30s | FW=%-8s | "
+            "VID=%s SSVID=%s CtrlID=0x%04x Ver=0x%08x MDTS=0x%x | NSID=0x%x Cap=%.2f GiB (max_lba=0x%llx blk_len=0x%x) | NUMA=%d\n",
+            dev->path,
+            dev->nvme_ctrl_dev[0] ? dev->nvme_ctrl_dev : "sim",
+            dev->pci_bdf[0] ? dev->pci_bdf : "sim",
+            dev->serial_number,
+            dev->model_number,
+            dev->firmware_rev,
+            dev->pci_vendor_id,
+            dev->pci_subsys_id,
+            dev->ctrl_id_num,
+            dev->nvme_version,
+            dev->mdts_bytes,
+            dev->nsid,
+            (double)dev->total_capacity_bytes / (1024.0 * 1024.0 * 1024.0),
+            (unsigned long long)(total_lbas_hw > 0 ? total_lbas_hw - 1 : 0),
+            dev->hw_sector_size,
+            dev->numa_node);
+    fflush(stderr);
 }
 
 int nvme_device_open(nvme_device_t *dev, const char *path, uint16_t drive_id,
@@ -287,6 +413,7 @@ int nvme_device_open(nvme_device_t *dev, const char *path, uint16_t drive_id,
          * Default active window cap on block devices is 4 GiB (1M 4KiB blocks = 24 MiB RAM per drive),
          * or user-specified --sim-size / --window-mb if provided. */
         uint64_t max_win_bytes = (sim_size_mb > 0 ? sim_size_mb : 4096ULL) * 1024ULL * 1024ULL;
+        dev->total_capacity_bytes = blk_bytes;
         dev->size_bytes = (blk_bytes > max_win_bytes) ? max_win_bytes : blk_bytes;
         detect_nvme_sysfs(dev);
         if (dev->nvme_ctrl_dev[0] != '\0') {
@@ -317,10 +444,12 @@ int nvme_device_open(nvme_device_t *dev, const char *path, uint16_t drive_id,
             close(dev->fd);
             return -errno;
         }
+        dev->total_capacity_bytes = target_bytes;
         dev->size_bytes = target_bytes;
     }
 
     dev->num_blocks = dev->size_bytes / dev->block_size;
+    nvme_query_identify_controller(dev);
     return 0;
 }
 
@@ -616,10 +745,10 @@ int nvme_cdb_do_sync_command(nvme_device_t *dev, const nvme_cdb_cmd_t *cdb_cmd,
         if (rc < 0) {
             int err = -errno;
             fprintf(stderr,
-                    "[CDB-CMD] %-12s (via %-10s) | ioctl=%-20s | scsi=%-21s CDB=[%s] -> "
+                    "[CDB-CMD] %-12s (SN=%-16s via %-10s) | ioctl=%-20s | scsi=%-21s CDB=[%s] -> "
                     "nvme_op=0x%02x (%s) nsid=0x%x cdw10=0x%08x cdw11=0x%08x cdw12=0x%08x len=%u | "
                     "rc=%d errno=%d (%s) result=0x%08x lat=%lluus\n",
-                    dev->path, target_dev, ioctl_name,
+                    dev->path, dev->serial_number, target_dev, ioctl_name,
                     cdb_scsi_op_name(cdb_cmd->cdb[0]), cdb_cmd->cdb_hex,
                     cdb_cmd->nvme_opcode, cdb_nvme_op_name(cdb_cmd->nvme_opcode, cdb_cmd->is_admin),
                     cdb_cmd->nsid, cdb_cmd->cdw10, cdb_cmd->cdw11, cdb_cmd->cdw12, cdb_cmd->data_len,
@@ -633,10 +762,10 @@ int nvme_cdb_do_sync_command(nvme_device_t *dev, const nvme_cdb_cmd_t *cdb_cmd,
             return err;
         }
         fprintf(stderr,
-                "[CDB-CMD] %-12s (via %-10s) | ioctl=%-20s | scsi=%-21s CDB=[%s] -> "
+                "[CDB-CMD] %-12s (SN=%-16s via %-10s) | ioctl=%-20s | scsi=%-21s CDB=[%s] -> "
                 "nvme_op=0x%02x (%s) nsid=0x%x cdw10=0x%08x cdw11=0x%08x cdw12=0x%08x len=%u | "
                 "rc=%d result=0x%08x lat=%lluus [OK]\n",
-                dev->path, target_dev, ioctl_name,
+                dev->path, dev->serial_number, target_dev, ioctl_name,
                 cdb_scsi_op_name(cdb_cmd->cdb[0]), cdb_cmd->cdb_hex,
                 cdb_cmd->nvme_opcode, cdb_nvme_op_name(cdb_cmd->nvme_opcode, cdb_cmd->is_admin),
                 cdb_cmd->nsid, cdb_cmd->cdw10, cdb_cmd->cdw11, cdb_cmd->cdw12, cdb_cmd->data_len,
@@ -651,10 +780,11 @@ int nvme_cdb_do_sync_command(nvme_device_t *dev, const nvme_cdb_cmd_t *cdb_cmd,
     }
     uint64_t lat_us = nvme_now_us() - t_start_us;
     fprintf(stderr,
-            "[CDB-CMD] %-12s (via sim)       | ioctl=%-20s | scsi=%-21s CDB=[%s] -> "
+            "[CDB-CMD] %-12s (SN=%-16s via sim)       | ioctl=%-20s | scsi=%-21s CDB=[%s] -> "
             "nvme_op=0x%02x (%s) nsid=0x%x cdw10=0x%08x cdw11=0x%08x cdw12=0x%08x len=%u | "
             "rc=0 result=0x00000000 lat=%lluus [OK]\n",
-            dev->path, cdb_cmd->is_admin ? "NVME_IOCTL_ADMIN_CMD" : "NVME_IOCTL_IO_CMD",
+            dev->path, dev->serial_number,
+            cdb_cmd->is_admin ? "NVME_IOCTL_ADMIN_CMD" : "NVME_IOCTL_IO_CMD",
             cdb_scsi_op_name(cdb_cmd->cdb[0]), cdb_cmd->cdb_hex,
             cdb_cmd->nvme_opcode, cdb_nvme_op_name(cdb_cmd->nvme_opcode, cdb_cmd->is_admin),
             cdb_cmd->nsid, cdb_cmd->cdw10, cdb_cmd->cdw11, cdb_cmd->cdw12, cdb_cmd->data_len,
@@ -763,10 +893,10 @@ ssize_t nvme_cdb_passthru_io(nvme_device_t *dev, void *buf, size_t io_size,
         uint64_t issued = atomic_load_explicit(&dev->cdb_cmds_issued, memory_order_relaxed);
         if (issued == 1 || (issued % 5000 == 0)) {
             fprintf(stderr,
-                    "[CDB-IO]  %-12s | ioctl=NVME_IOCTL_IO_CMD | scsi=%-9s CDB=[%s] -> "
+                    "[CDB-IO]  %-12s (SN=%-16s) | ioctl=NVME_IOCTL_IO_CMD | scsi=%-9s CDB=[%s] -> "
                     "nvme_op=0x%02x (%s) nsid=0x%x slba=0x%llx cdw10=0x%08x cdw11=0x%08x cdw12=0x%08x len=%u | "
                     "rc=%d result=0x%08x (cmd #%llu)\n",
-                    dev->path, cdb_scsi_op_name(cptr->cdb[0]), cptr->cdb_hex,
+                    dev->path, dev->serial_number, cdb_scsi_op_name(cptr->cdb[0]), cptr->cdb_hex,
                     cptr->nvme_opcode, cdb_nvme_op_name(cptr->nvme_opcode, false),
                     cptr->nsid, (unsigned long long)cptr->slba,
                     cptr->cdw10, cptr->cdw11, cptr->cdw12, cptr->data_len,
@@ -909,9 +1039,9 @@ int nvme_cdb_passthru_reset(nvme_device_t *dev, nvme_reset_type_t reset_type,
             timing.sync_cmd_status = 0;
             uint64_t reset_num = atomic_load(&dev->cdb_reset_count) + 1;
             fprintf(stderr,
-                    "[CDB-RESET] %-12s | reset #%llu completed | CDB=[%s] | sync_admin_cmds=%u | "
+                    "[CDB-RESET] %-12s (SN=%-16s) | reset #%llu completed | CDB=[%s] | sync_admin_cmds=%u | "
                     "lost=%lluus on_bus=%lluus drv_ready=%lluus queue_ready=%lluus | status=OK\n",
-                    dev->path, (unsigned long long)reset_num, timing.reset_cdb_hex,
+                    dev->path, dev->serial_number, (unsigned long long)reset_num, timing.reset_cdb_hex,
                     timing.sync_admin_cmds_sent,
                     (unsigned long long)timing.device_lost_us,
                     (unsigned long long)timing.device_on_bus_us,
@@ -928,11 +1058,10 @@ int nvme_cdb_passthru_reset(nvme_device_t *dev, nvme_reset_type_t reset_type,
 
         /* Execute translator sync CDB commands (_do_sync_command) */
         nvme_cdb_do_sync_command(dev, &tur_cdb,  NULL,      30000);
-        nvme_cdb_do_sync_command(dev, &pm_cdb,   NULL,      30000);
         nvme_cdb_do_sync_command(dev, &ssu_cdb,  admin_buf, 30000);
         nvme_cdb_do_sync_command(dev, &inq_cdb,  admin_buf, 30000);
         nvme_cdb_do_sync_command(dev, &log_cdb,  admin_buf, 30000);
-        timing.sync_admin_cmds_sent += 5;
+        timing.sync_admin_cmds_sent += 4;
         nvme_sleep_us(4000);
         timing.drive_ready_us = nvme_now_us() - t0_us;
 
@@ -945,9 +1074,9 @@ int nvme_cdb_passthru_reset(nvme_device_t *dev, nvme_reset_type_t reset_type,
         atomic_store_explicit(&dev->queues_ready, true, memory_order_release);
         uint64_t reset_num = atomic_load(&dev->cdb_reset_count) + 1;
         fprintf(stderr,
-                "[CDB-RESET] %-12s | reset #%llu completed | CDB=[%s] | sync_admin_cmds=%u | "
+                "[CDB-RESET] %-12s (SN=%-16s) | reset #%llu completed | CDB=[%s] | sync_admin_cmds=%u | "
                 "lost=%lluus on_bus=%lluus drv_ready=%lluus queue_ready=%lluus | status=OK\n",
-                dev->path, (unsigned long long)reset_num, timing.reset_cdb_hex,
+                dev->path, dev->serial_number, (unsigned long long)reset_num, timing.reset_cdb_hex,
                 timing.sync_admin_cmds_sent,
                 (unsigned long long)timing.device_lost_us,
                 (unsigned long long)timing.device_on_bus_us,

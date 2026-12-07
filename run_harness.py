@@ -22,13 +22,15 @@ from nvme_stress_suite.harness import MultiDriveHarness, load_spec_file  # noqa:
 def print_report(report: Dict[str, Any]) -> None:
     status_str = "PASS" if report["passed"] else "FAIL"
     sync_str = "SYNC_RESETS=ON" if report.get("sync_resets", True) else "SYNC_RESETS=OFF"
-    print("=" * 108)
+    print("=" * 124)
     print(
         f"[{status_str}] Multi-Drive Harness: '{report['harness_run']}' | "
         f"Tool: {report['tool']} | Mode: {'PARALLEL' if report['parallel'] else 'SEQUENTIAL'} | "
         f"{sync_str} | Wall Time: {report['wall_time_sec']:.2f}s"
     )
-    print("=" * 108)
+    if report.get("log_file"):
+        print(f"Detailed Log File: {report['log_file']} (also: {report.get('latest_log_file', '')})")
+    print("=" * 124)
 
     if report.get("synchronized_reset_waves"):
         print("Synchronized Cross-Drive Reset Waves:")
@@ -38,36 +40,38 @@ def print_report(report: Dict[str, Any]) -> None:
                 f"Signaled {len(w['devices_signaled'])} drives simultaneously "
                 f"(dispatch skew: {w['dispatch_skew_us']:.1f} us)"
             )
-        print("-" * 108)
+        print("-" * 124)
 
     if report.get("devices_skipped"):
         print("Skipped Drives (Safety Filter):")
         for sk in report["devices_skipped"]:
             print(f"  [SKIP] {sk['device']}: {sk['reason']}")
-        print("-" * 108)
+        print("-" * 124)
 
     print(
-        f"{'DEVICE':<22} {'STATUS':<8} {'IOPS':>12} {'BW (MiB/s)':>12} "
-        f"{'VERIFIED':>12} {'MISCMP':>8} {'IO_ERR':>8} {'RESETS':>8} {'REC_MS':>10}"
+        f"{'DEVICE':<16} {'SERIAL_NUMBER':<18} {'FW_REV':<10} {'STATUS':<6} {'IOPS':>10} {'BW (MiB/s)':>11} "
+        f"{'VERIFIED':>10} {'MISCMP':>7} {'IO_ERR':>7} {'RESETS':>7} {'REC_MS':>9}"
     )
-    print("-" * 108)
+    print("-" * 124)
     for r in report["device_results"]:
         st = "PASS" if r["passed"] else "FAIL"
+        sn = str(r.get("serial_number", "-"))[:17]
+        fw = str(r.get("firmware_revision", "-"))[:9]
         rec_ms = float(r.get("last_reset_recovery_ms", 0.0))
         print(
-            f"{r['device']:<22} {st:<8} {r['iops']:>12.1f} {r['bw_mib_s']:>12.2f} "
-            f"{r['verified_blocks']:>12} {r['miscompares']:>8} {r['io_errors']:>8} "
-            f"{r['resets_triggered']:>8} {rec_ms:>10.2f}"
+            f"{r['device']:<16} {sn:<18} {fw:<10} {st:<6} {r['iops']:>10.1f} {r['bw_mib_s']:>11.2f} "
+            f"{r['verified_blocks']:>10} {r['miscompares']:>7} {r['io_errors']:>7} "
+            f"{r['resets_triggered']:>7} {rec_ms:>9.2f}"
         )
-    print("-" * 108)
+    print("-" * 124)
     agg = report["aggregate"]
     print(
-        f"{'AGGREGATE TOTALS':<22} {status_str:<8} {agg['total_iops']:>12.1f} "
-        f"{agg['total_bw_mib_s']:>12.2f} {agg['total_verified_blocks']:>12} "
-        f"{agg['total_miscompares']:>8} {agg['total_io_errors']:>8} "
-        f"{agg.get('total_resets_triggered', 0):>8}"
+        f"{'AGGREGATE TOTALS':<16} {'-':<18} {'-':<10} {status_str:<6} {agg['total_iops']:>10.1f} "
+        f"{agg['total_bw_mib_s']:>11.2f} {agg['total_verified_blocks']:>10} "
+        f"{agg['total_miscompares']:>7} {agg['total_io_errors']:>7} "
+        f"{agg.get('total_resets_triggered', 0):>7}"
     )
-    print("=" * 108)
+    print("=" * 124)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -115,6 +119,14 @@ def main(argv: list[str] | None = None) -> int:
         help="Run across devices sequentially instead of in parallel",
     )
     parser.add_argument(
+        "--log-dir",
+        help="Directory to write detailed Merlin/Falcon execution logs (default: ./logs)",
+    )
+    parser.add_argument(
+        "--log-file",
+        help="Explicit file path for the detailed execution log",
+    )
+    parser.add_argument(
         "-o", "--output",
         help="Write full consolidated JSON report to file",
     )
@@ -135,6 +147,8 @@ def main(argv: list[str] | None = None) -> int:
         cli_nvme_resets=args.nvme_resets,
         cli_reset_interval_sec=args.reset_interval,
         cli_io_mode=args.io_mode,
+        cli_log_dir=args.log_dir,
+        cli_log_file=args.log_file,
     )
 
     report = harness.execute()

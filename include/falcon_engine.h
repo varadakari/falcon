@@ -134,6 +134,16 @@ typedef struct {
     uint64_t           cdb_resets_triggered;
     double             last_reset_recovery_ms;
     nvme_reset_timing_t last_reset_timing;
+    char               serial_number[64];
+    char               model_number[128];
+    char               firmware_rev[64];
+    char               pci_vendor_id[16];
+    char               pci_subsys_id[16];
+    char               pci_bdf[64];
+    char               ctrl_dev[512];
+    uint32_t           nsid;
+    uint32_t           hw_sector_size;
+    uint64_t           total_capacity_bytes;
     char               first_error_detail[256];
 
     nvme_lat_summary_t read_lat;

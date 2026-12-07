@@ -832,8 +832,8 @@ int falcon_run(const falcon_config_t *cfg, falcon_results_t *results_out) {
             double inst_cdb_s = (double)(cur_cdb - prev_cdb) / dt;
             if (!cfg->quiet || cfg->io_mode == IO_MODE_CDB) {
                 fprintf(stderr,
-                        "[FALCON-LIVE] %-12s | t=%4.0fs | IOPS=%8.1f | BW=%7.1f MiB/s | R=%llu W=%llu Ovl=%llu | CDB_cmds=%llu (%.0f/s) | Err=%llu\n",
-                        cfg->device_path, (double)elapsed_loop_us / 1000000.0,
+                        "[FALCON-LIVE] %-12s (SN=%-16s) | t=%4.0fs | IOPS=%8.1f | BW=%7.1f MiB/s | R=%llu W=%llu Ovl=%llu | CDB_cmds=%llu (%.0f/s) | Err=%llu\n",
+                        cfg->device_path, dev.serial_number, (double)elapsed_loop_us / 1000000.0,
                         inst_iops, inst_mb_s,
                         (unsigned long long)cur_r, (unsigned long long)cur_w, (unsigned long long)cur_o,
                         (unsigned long long)cur_cdb, inst_cdb_s, (unsigned long long)cur_err);
@@ -914,6 +914,16 @@ int falcon_run(const falcon_config_t *cfg, falcon_results_t *results_out) {
     results_out->io_errors             += atomic_load(&dev.reset_timeout_errors);
     results_out->last_reset_recovery_ms = (double)atomic_load(&dev.last_reset_recovery_us) / 1000.0;
     results_out->last_reset_timing      = dev.last_reset_timing;
+    snprintf(results_out->serial_number, sizeof(results_out->serial_number), "%s", dev.serial_number);
+    snprintf(results_out->model_number, sizeof(results_out->model_number), "%s", dev.model_number);
+    snprintf(results_out->firmware_rev, sizeof(results_out->firmware_rev), "%s", dev.firmware_rev);
+    snprintf(results_out->pci_vendor_id, sizeof(results_out->pci_vendor_id), "%s", dev.pci_vendor_id);
+    snprintf(results_out->pci_subsys_id, sizeof(results_out->pci_subsys_id), "%s", dev.pci_subsys_id);
+    snprintf(results_out->pci_bdf, sizeof(results_out->pci_bdf), "%s", dev.pci_bdf);
+    snprintf(results_out->ctrl_dev, sizeof(results_out->ctrl_dev), "%s", dev.nvme_ctrl_dev);
+    results_out->nsid                 = dev.nsid;
+    results_out->hw_sector_size       = dev.hw_sector_size;
+    results_out->total_capacity_bytes = dev.total_capacity_bytes;
     snprintf(results_out->first_error_detail, sizeof(results_out->first_error_detail),
              "%s", shared.first_error);
 
@@ -955,6 +965,16 @@ int falcon_write_json_report(const char *path, const falcon_config_t *cfg,
     fprintf(fp, "  \"suite\": \"falcon\",\n");
     fprintf(fp, "  \"passed\": %s,\n", res->passed ? "true" : "false");
     fprintf(fp, "  \"device\": \"%s\",\n", cfg->device_path);
+    fprintf(fp, "  \"serial_number\": \"%s\",\n", res->serial_number);
+    fprintf(fp, "  \"model_number\": \"%s\",\n", res->model_number);
+    fprintf(fp, "  \"firmware_revision\": \"%s\",\n", res->firmware_rev);
+    fprintf(fp, "  \"pci_vendor_id\": \"%s\",\n", res->pci_vendor_id);
+    fprintf(fp, "  \"pci_subsystem_vendor_id\": \"%s\",\n", res->pci_subsys_id);
+    fprintf(fp, "  \"pci_bdf\": \"%s\",\n", res->pci_bdf);
+    fprintf(fp, "  \"ctrl_dev\": \"%s\",\n", res->ctrl_dev);
+    fprintf(fp, "  \"nsid\": %u,\n", res->nsid);
+    fprintf(fp, "  \"hw_sector_size\": %u,\n", res->hw_sector_size);
+    fprintf(fp, "  \"total_capacity_bytes\": %llu,\n", (unsigned long long)res->total_capacity_bytes);
     fprintf(fp, "  \"io_mode\": \"%s\",\n", cfg->io_mode == IO_MODE_CDB ? "cdb" : "block");
     fprintf(fp, "  \"implementer\": \"%s\",\n", cfg->io_mode == IO_MODE_CDB ? "nvme_scsi_implementer" : "linux_block_aio");
     fprintf(fp, "  \"preset\": \"%s\",\n", cfg->preset);

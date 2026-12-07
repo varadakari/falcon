@@ -109,6 +109,7 @@ typedef struct {
     nvme_io_mode_t io_mode;    /* IO_MODE_BLOCK or IO_MODE_CDB */
     uint32_t nsid;             /* NVMe Namespace ID (queried via NVME_IOCTL_ID, default 1) */
     uint32_t hw_sector_size;   /* Hardware logical block size in bytes (512 or 4096, matching log 0x200) */
+    uint64_t total_capacity_bytes; /* Full physical device capacity in bytes */
     uint64_t size_bytes;
     uint64_t block_size;       /* Logical block size (norm. 4096 for stress) */
     uint64_t num_blocks;       /* size_bytes / 4096 */
@@ -116,6 +117,14 @@ typedef struct {
     char     nvme_ctrl_path[256]; /* e.g., /sys/class/nvme/nvme0 */
     char     nvme_ctrl_dev[64];   /* e.g., /dev/nvme0 */
     char     pci_bdf[64];         /* e.g., 0000:01:00.0 */
+    char     serial_number[64];   /* e.g., 005T1700001532 */
+    char     model_number[128];   /* e.g., Tsecond BLK-E-16T-OPAL-G1-M2 */
+    char     firmware_rev[64];    /* e.g., 3F9399EP */
+    char     pci_vendor_id[16];   /* e.g., 1b4b */
+    char     pci_subsys_id[16];   /* e.g., 1b4b */
+    uint16_t ctrl_id_num;         /* Controller ID from Identify Controller */
+    uint32_t nvme_version;        /* NVMe Version from Identify Controller (e.g. 0x00010400) */
+    uint32_t mdts_bytes;          /* Maximum Data Transfer Size in bytes */
 
     /* CDB / Passthrough telemetry */
     _Atomic uint64_t cdb_cmds_issued;
