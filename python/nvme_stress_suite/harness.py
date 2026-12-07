@@ -513,13 +513,13 @@ class MultiDriveHarness:
             ctrl_dev = chars["ctrl_dev"]
             pci_bdf = chars["pci_bdf"]
 
-            # Console summary line per drive with Serial Number, Model, FW, Capacity, PCI BDF
+            # Detailed log line per drive with Serial Number, Model, FW, Capacity, PCI BDF (file only)
             self._log_entry(
                 "INFO",
                 f"Discovered {dev_path:<13} (ctrl={ctrl_dev:<10} bdf={pci_bdf:<12}) | "
                 f"SN={sn:<18} | Model={model:<30} | FW={fw:<8} | Cap={chars['capacity_gib']:>7.2f} GiB "
                 f"(LBA=0x{chars['returned_logical_block_address']} blk=0x{chars['block_length_hex']}) | NUMA={chars['numa_node']}",
-                also_stdout=self.verbose_reset_logs,
+                also_stdout=False,
             )
 
             # 1. report_characteristics block (matching Merlin log)
@@ -631,6 +631,12 @@ class MultiDriveHarness:
             self._log_entry("DEBUG", json.dumps(id_payload, indent=2))
             self._log_entry("DEBUG", f"nvme_identify on [{drv_label}] complete.")
 
+        self._log_entry(
+            "INFO",
+            f"Discovered {len(safe_devices)} target NVMe drive(s) (mode={self.params.get('io_mode', 'cdb')}, duration={self.params.get('duration_sec', 10)}s) — verbose details logged to {self.log_file_path}",
+            also_stdout=self.verbose_reset_logs,
+        )
+
     def _run_synchronized_reset_coordinator(self, total_resets: int, interval_sec: float) -> None:
         """
         Background coordinator thread that replicates the Merlin/Chameleon periodic reset thread pool:
@@ -661,11 +667,6 @@ class MultiDriveHarness:
             signaled_devs: List[str] = []
 
             self._log_banner(f"Starting Periodic Reset (Wave {wave}/{total_resets})")
-            self._log_entry(
-                "INFO",
-                f"[PeriodicReset] Starting Periodic Reset (wave {wave}/{total_resets}) across {len(targets)} drives simultaneously",
-                also_stdout=self.verbose_reset_logs,
-            )
 
             # Fire SIGUSR1 to all drive processes in a tight loop (< 1ms skew across all 18 drives)
             for dev, proc in targets:
@@ -678,7 +679,7 @@ class MultiDriveHarness:
                     self._log_entry(
                         "INFO",
                         f"[PeriodicReset] Sending a reset (nvme_reset) to: {drv_label} Slice 0 ({dev}, SN={sn}, pid={proc.pid})",
-                        also_stdout=self.verbose_reset_logs,
+                        also_stdout=False,
                     )
                     sess_rst = self._next_session_id()
                     self._log_entry(
@@ -689,6 +690,11 @@ class MultiDriveHarness:
                     pass
 
             skew_us = (time.monotonic_ns() - t_start_ns) / 1000.0
+            self._log_entry(
+                "INFO",
+                f"[PeriodicReset] Wave {wave}/{total_resets}: Reset sent simultaneously across {len(signaled_devs)} drives (dispatch skew={skew_us:.1f} us)",
+                also_stdout=self.verbose_reset_logs,
+            )
             self.reset_events_log.append({
                 "wave": wave,
                 "timestamp": wave_ts,
@@ -697,7 +703,7 @@ class MultiDriveHarness:
             })
 
     def _run_cli_managed(self, cmd: List[str], dev_path: str, json_path: str) -> Tuple[int, str, str]:
-        """Launches a CLI binary via Popen, registers it for synchronized SIGUSR1 resets, and streams live reset/error stderr lines to both console and detailed log file."""
+        """Launches a CLI binary via Popen, registers it for synchronized SIGUSR1 resets, writes full verbose logs to file, and prints only errors/warnings/reset summaries to screen."""
         chars = self.device_characteristics.get(dev_path, {})
         sn = chars.get("serial_number", "unknown")
         drv_label = chars.get("drive_name", dev_path)
@@ -719,14 +725,17 @@ class MultiDriveHarness:
                 clean = line.rstrip()
                 if not clean:
                     continue
-                lvl = "ERROR" if ("ERR" in clean or "[ERROR]" in clean) else "INFO"
-                show_console = self.verbose_reset_logs and (
-                    "[NVME-ID]" in clean
-                    or "[CDB-" in clean
-                    or "[FALCON-LIVE]" in clean
+                is_err = (
+                    "[CDB-IO-ERR]" in clean
+                    or "[CDB-RESET] ERROR" in clean
                     or "[ERROR]" in clean
-                    or "[WARN]" in clean
+                    or "FAILED" in clean
+                    or "MISCOMPARE" in clean
                 )
+                is_warn = "[WARN]" in clean or "WARNING" in clean
+                lvl = "ERROR" if is_err else ("WARNING" if is_warn else "INFO")
+                # Print only errors, warnings, or failed resets to console; full verbose CDB/IO/live trace stays in the log file
+                show_console = is_err or is_warn
                 self._log_entry(lvl, clean, also_stdout=show_console)
 
         err_thread = threading.Thread(target=_read_stderr, daemon=True)
@@ -819,7 +828,7 @@ class MultiDriveHarness:
                 f"CDB_cmds={res.metrics.get('cdb_cmds_issued', 0)} | "
                 f"Resets={res.integrity.get('resets_triggered', 0)} | "
                 f"Err={res.integrity.get('io_errors', 0)}",
-                also_stdout=self.verbose_reset_logs,
+                also_stdout=(not res.passed),
             )
             self._log_entry("DEBUG", f"Final statistics for {drv_label} (SN={sn}):\n" + json.dumps(drv_stat_payload, indent=2))
 
