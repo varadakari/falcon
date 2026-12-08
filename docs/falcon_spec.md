@@ -95,10 +95,15 @@ From the specification diagram, Falcon defines **four orthogonal dimensions** of
     - If a block is currently marked `write_in_progress` by a concurrent thread at the exact instant a Read or Read Overlay thread reads it, verification validates that the block matches *either* the pre-write generation, the new generation, or skips transient torn-write comparison if hardware atomicity (`AWUN`/`AWUPF`) is smaller than the block; all quiescent blocks (`write_in_progress == 0`) MUST strictly verify their header magic, LBA address, generation stamp, and payload checksum.
     - Any mismatch on a quiescent block is immediately flagged and logged as a **Data Miscompare**.
 
-### FR-FAL-08: Bus Resets During I/O
-- Falcon SHALL include a dedicated **Bus Reset Injector Thread** (optional, enabled via `--bus-resets` / `--reset-interval`):
-  - Periodically triggers NVMe controller resets (`/sys/class/nvme/nvmeX/reset_controller`) or PCIe link/function-level resets (`/sys/bus/pci/devices/<BDF>/reset` or remove/rescan) while Blue, Red, and Green threads are actively issuing I/O.
-  - Coordinates with the verification table so that I/Os aborted by the reset (`-EIO`, `-ENODEV`, `-ECANCELED`) are recorded as `reset_io_errors` rather than data corruptions, and verifies that once the device recovers, subsequent reads match either the pre-reset or post-reset committed generation.
+### FR-FAL-08: Bus Resets & Direct CDB Passthrough Resets During I/O
+- Falcon SHALL include a dedicated **Bus Reset Injector** (enabled via `--bus-resets`, `--reset-interval`, or external `SIGUSR1` from the multi-drive harness):
+  - **Direct CDB Passthrough Reset (`--io-mode cdb` / `--reset-type cdb`)**: Bypasses the kernel's `NVME_IOCTL_RESET` / `reset_controller` driver path and executes a 6-step `_do_sync_command` CDB/Admin sequence (`0x00` Flush, `0x06` Identify Controller `CNS=1`, `0x06` Identify Namespace `CNS=0`, `0x02` Get Log Page Error Info, `0x02` Get Log Page SMART/Health, `0x0A` Get Features Number of Queues `FID=0x07`) via `NVME_IOCTL_IO_CMD` / `NVME_IOCTL_ADMIN_CMD`, recording `nvme_reset_timing_statistics` (`device_lost_duration_us`, `device_on_bus_duration_us`, `drive_not_ready_duration_us`, `drive_ready_duration_us`, `queue_ready_duration_us`).
+  - **Driver/PCIe Reset (`--reset-type nvme|pcie`)**: Triggers NVMe controller resets (`/sys/class/nvme/nvmeX/reset_controller`) or PCIe function-level resets (`/sys/bus/pci/devices/<BDF>/reset`) while Blue, Red, and Green threads are actively issuing I/O.
+  - Coordinates with the verification table so that I/Os aborted by the reset (`-EIO`, `-ENODEV`, `-ECANCELED`) are recorded as `reset_io_errors` rather than data corruptions, and verifies that once the device recovers within the 20-second queue readiness threshold, subsequent reads match either the pre-reset or post-reset committed generation.
+
+### FR-FAL-09: Direct CDB I/O Submission (`--io-mode cdb`) & Detailed Telemetry Logging
+- When `--io-mode cdb` is selected, Falcon SHALL construct 16-byte SCSI CDBs (`READ(16) = 0x88`, `WRITE(16) = 0x8A`, `UNMAP = 0x42`), translate them into 64-byte NVMe SQEs (`opcode 0x02`/`0x01`/`0x09`), and submit direct `NVME_IOCTL_IO_CMD` passthrough commands alongside high-QD `O_DIRECT` Kernel AIO.
+- On device open, Falcon SHALL query NVMe Identify Controller (`opcode 0x06, CNS=1`) and sysfs to capture `serial_number`, `model_number`, `firmware_rev`, `pci_vendor_id`, `pci_subsys_id`, `ctrl_id_num`, `nvme_version`, and `mdts_bytes`, and tag `[NVME-ID]`, `[CDB-CMD]`, `[CDB-IO]`, `[CDB-RESET]`, and `[FALCON-LIVE]` log lines with `SN=<serial_number>`.
 
 ---
 
@@ -153,7 +158,8 @@ Core Options:
   --rw-mix <0-100>             Write percentage on Blue/Red threads (default: 70)
   -V, --verify                 Enable per-block header/CRC data comparison (default: on)
   --bus-resets <N>             Inject N controller/bus resets during run (default: 0)
-  --reset-type <nvme|pcie>     Bus reset mechanism (default: nvme)
+  --reset-type <nvme|pcie|cdb> Reset mechanism: 'nvme', 'pcie', or 'cdb' (default: nvme; auto 'cdb' in cdb mode)
+  --io-mode <block|cdb>        I/O path: 'block' (Linux AIO/pread/pwrite) or 'cdb' (16B SCSI CDB -> NVME_IOCTL_IO_CMD)
   --sim-size <MB>              Create/use simulation file of <MB> size if path is not a block dev
   --json-out <file>            Write structured JSON test report & per-segment telemetry
 ```
